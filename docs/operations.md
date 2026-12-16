@@ -38,6 +38,12 @@ FROM admissions WHERE state != 'sent' GROUP BY state;
 3. Within an authorized console compare both identifiers and the Encounter subject. If either conflicts, leave the item in review. If records agree or neither exists, call `replay(db, message)` and then `dispatch(db, send)` with the same durable connection. Verify both response entries before resuming. The CLI retains the queue. An unbound older queue with existing work must be reconciled before using a new file.
 4. For a mapping regression pause intake, preserve the database and revert to the previous mapping. Reconcile previously accepted resources with the partner before any correction.
 
+## Upgrade and recovery
+
+The sample expects MSH-11 to be exactly `P` even for synthetic fixtures. Route training and debugging feeds to separate environments upstream. Before reusing an older queue, reconcile any mixed-mode history against the source feed. The queue does not retain the original processing ID.
+
+A malformed compressed acknowledgment leaves the remote outcome unknown. The dispatcher records one attempt, marks that admission for review and continues with the next eligible item. Follow the reconciliation steps above before replay.
+
 ## What changes in production?
 
 | Azure Well-Architected pillar | Operational design |

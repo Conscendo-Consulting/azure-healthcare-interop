@@ -32,6 +32,7 @@ def parse(raw: str) -> Admission:
             str(header[3]) != "ADT"
             or str(header[4]) != "NORTH"
             or str(header[9]) not in {"ADT^A01", "ADT^A01^ADT_A01"}
+            or str(header[11]) != "P"
             or str(header[12]) != "2.5.1"
             or str(event["PV1"][0][2]) != "I"
         ):

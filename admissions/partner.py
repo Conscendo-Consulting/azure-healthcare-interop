@@ -15,6 +15,9 @@ def deliver(client: httpx.Client, bundle: dict) -> Outcome:
                 "Accept": "application/fhir+json",
             },
         )
+    except httpx.DecodingError:
+        # The partner may have committed before returning an unreadable response.
+        return "review"
     except httpx.TransportError:
         return "retry"
     if response.status_code in (408, 429) or response.status_code >= 500:

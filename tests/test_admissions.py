@@ -199,3 +199,43 @@ def test_existing_queue_cannot_be_redirected(db):
         bind_partner(empty, "partner-a")
         with pytest.raises(Conflict):
             bind_partner(empty, "partner-b")
+
+
+@pytest.mark.parametrize("mode", ["T", "D", "", "P^T", "P~T"])
+def test_nonproduction_messages_cannot_claim_a_control_id(mode):
+    with closing(sqlite3.connect(":memory:")) as queue:
+        initialize(queue)
+        with pytest.raises(InvalidAdmission):
+            accept(queue, parse(SAMPLE.replace("|P|2.5.1", f"|{mode}|2.5.1")))
+        assert accept(queue, parse(SAMPLE))
+
+
+def test_corrupt_acknowledgement_does_not_block_later_work(tmp_path):
+    from admissions.simulator import Partner
+
+    path = tmp_path / "queue.sqlite"
+    with (
+        closing(sqlite3.connect(path)) as queue,
+        closing(sqlite3.connect(":memory:")) as remote,
+    ):
+        initialize(queue)
+        accept(queue, parse(SAMPLE), now=1)
+        accept(queue, Admission("M2", "P1", "V2"), now=2)
+        partner = Partner(remote)
+
+        def respond(request):
+            response = partner(request)
+            if remote.execute("SELECT COUNT(*) FROM encounters").fetchone()[0] == 1:
+                return httpx.Response(
+                    200, headers={"Content-Encoding": "gzip"}, content=b"broken"
+                )
+            return response
+
+        with httpx.Client(
+            base_url="https://partner.invalid", transport=httpx.MockTransport(respond)
+        ) as client:
+            dispatch(queue, lambda bundle: deliver(client, bundle), now=3)
+    with closing(sqlite3.connect(path)) as queue:
+        assert queue.execute(
+            "SELECT message, state, attempts FROM admissions ORDER BY message"
+        ).fetchall() == [("M1", "review", 1), ("M2", "sent", 1)]

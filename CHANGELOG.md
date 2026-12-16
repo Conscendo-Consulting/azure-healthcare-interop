@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Require exactly `P` in MSH-11 before reserving an admission identifier.
+- Move unreadable compressed acknowledgments to review and continue dispatching the batch.
+
 ## 0.2.0
 
 - Validate complete control, patient and visit identifiers against the NORTH profile.

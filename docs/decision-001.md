@@ -10,6 +10,8 @@ Validate entire source identifiers against the agreed NORTH profile before extra
 
 A remote commit and a local acknowledgment cannot be one SQLite transaction. Send both conditional creates together and repeat them with stable identifiers when the response is lost. The local simulator models these two writes only.
 
+Validate the processing ID before deduplication so a training message cannot reserve a production control ID. A decoding failure can follow a successful partner commit. Isolate that admission for manual reconciliation while the rest of the batch continues.
+
 ## Tradeoffs
 
 A leased queue supports multiple consumers but would obscure the single-dispatcher failure sequence. A file-backed queue can demonstrate process recovery without cloud resources. Use separate, paced workers and partner-specific retry windows before scaling.

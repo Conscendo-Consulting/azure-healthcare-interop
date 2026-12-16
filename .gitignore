@@ -1,0 +1,17 @@
+bin/
+obj/
+TestResults/
+.venv/
+.ruff_cache/
+.pytest_cache/
+__pycache__/
+*.sqlite*
+.env*
+.terraform/
+*.tfstate*
+*.tfvars
+*.tfplan
+crash.log
+.DS_Store
+.vs/
+.idea/

@@ -1,4 +1,4 @@
-![conscendo](docs/conscendo.svg)
+![conscendo](docs/conscendo.png)
 
 # Recovering admissions after a partner outage
 

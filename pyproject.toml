@@ -1,0 +1,16 @@
+[project]
+name = "azure-healthcare-interop"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "azure-identity>=1.27.1",
+    "fhir-resources>=8,<9",
+    "hl7>=0.6.1",
+    "httpx>=0.29.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]

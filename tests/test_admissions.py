@@ -81,8 +81,9 @@ def test_restart_after_lost_acknowledgement(tmp_path):
 
 
 def test_manual_replay_after_three_failures(db):
-    for _ in range(3):
-        dispatch(db, lambda _: "retry")
+    start = db.execute("SELECT received_at FROM admissions").fetchone()[0]
+    for offset in (0, 1, 3):
+        dispatch(db, lambda _: "retry", now=start + offset)
     assert counts(db) == {"review": 1}
     dispatch(db, lambda _: pytest.fail("No automatic replay"))
     replay(db, "M1")
@@ -121,3 +122,80 @@ def test_partner_must_confirm_both_entries():
         transport=httpx.MockTransport(partner), base_url="https://partner.example.org"
     ) as client:
         assert deliver(client, transaction(parse(SAMPLE))) == "sent"
+
+
+@pytest.mark.parametrize(
+    "visit", ["V1^^^SOUTH", "V1~V2", "V1^^^NORTH&OTHER", "V1^^^NORTH~V2"]
+)
+def test_ambiguous_visit_cannot_share_an_encounter(visit):
+    with pytest.raises(InvalidAdmission):
+        parse(SAMPLE.replace("V1\r", visit + "\r"))
+
+
+def test_explicit_local_authority_matches_unqualified_visit():
+    assert parse(SAMPLE.replace("V1\r", "V1^^^NORTH\r")) == parse(SAMPLE)
+
+
+def test_retry_makes_progress_under_continuous_arrivals(db):
+    start = db.execute("SELECT received_at FROM admissions").fetchone()[0]
+    dispatch(db, lambda _: "retry", now=start)
+    dispatch(db, lambda _: pytest.fail("Too early"), now=start)
+    for i in range(10):
+        accept(db, Admission(f"new{i}", "P1", f"visit{i}"), now=start + i)
+        dispatch(db, lambda _: "sent", limit=1, now=start + i)
+    assert db.execute("SELECT state FROM admissions WHERE message='M1'").fetchone() == (
+        "sent",
+    )
+
+
+def test_partner_commit_survives_lost_response(tmp_path):
+    from admissions.__main__ import simulate
+
+    simulate(tmp_path)
+    with closing(sqlite3.connect(tmp_path / "partner.sqlite")) as remote:
+        assert remote.execute("SELECT COUNT(*) FROM patients").fetchone() == (1,)
+        assert remote.execute("SELECT COUNT(*) FROM encounters").fetchone() == (1,)
+    with closing(sqlite3.connect(tmp_path / "queue.sqlite")) as db:
+        assert db.execute(
+            "SELECT attempts,received_at,sent_at FROM admissions"
+        ).fetchone() == (2, 100, 101)
+
+
+def test_upgrade_preserves_pending_work():
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute(
+            "CREATE TABLE admissions(message TEXT PRIMARY KEY, patient TEXT, visit TEXT, attempts INTEGER, state TEXT)"
+        )
+        with db:
+            db.execute("INSERT INTO admissions VALUES ('M1','P1','V1',1,'pending')")
+        initialize(db)
+        initialize(db)
+        dispatch(db, lambda _: "sent")
+        assert counts(db) == {"sent": 1}
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("M1", "M1~M2"),
+        ("M1", "M1^M2"),
+        ("NORTH^MR", "NORTH&1.2.3&ISO^MR"),
+        ("|NORTH|", "|NORTH&OTHER|"),
+    ],
+)
+def test_identifiers_are_validated_before_normalization(old, new):
+    with pytest.raises(InvalidAdmission):
+        parse(SAMPLE.replace(old, new))
+
+
+def test_existing_queue_cannot_be_redirected(db):
+    from admissions.outbox import bind_partner
+
+    with pytest.raises(Conflict):
+        bind_partner(db, "partner-a")
+    with closing(sqlite3.connect(":memory:")) as empty:
+        initialize(empty)
+        bind_partner(empty, "partner-a")
+        bind_partner(empty, "partner-a")
+        with pytest.raises(Conflict):
+            bind_partner(empty, "partner-b")

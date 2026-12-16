@@ -19,16 +19,23 @@ Terraform provisions a workspace, an R4 service and FHIR Data Writer access for 
 terraform -chdir=infra plan -out=sandbox.tfplan
 # Review the plan and subscription before applying.
 terraform -chdir=infra apply sandbox.tfplan
-uv run python -m admissions --fhir "$(terraform -chdir=infra output -raw fhir_origin)"
+uv run python -m admissions --queue partner.sqlite --fhir "$(terraform -chdir=infra output -raw fhir_origin)"
 ```
 
-Allow time for role propagation. Run twice and search the service by the two identifier systems shown in [mapping.py](../admissions/mapping.py). Verify one Patient and one Encounter linked to that Patient. Inspect the service's [transaction capabilities](https://learn.microsoft.com/azure/healthcare-apis/fhir/rest-api-capabilities) before using another implementation.
+Allow time for role propagation. Repeat with a second fresh queue filename to exercise conditional creates. Reusing the first queue skips a completed event. Search the service by the two identifier systems shown in [mapping.py](../admissions/mapping.py). Verify one Patient and one Encounter linked to that Patient. Inspect the service's [transaction capabilities](https://learn.microsoft.com/azure/healthcare-apis/fhir/rest-api-capabilities) before using another implementation.
 
 ## Reconciliation
 
+Keep one dispatcher per queue. Stop it before inspecting the file. Back up older databases before first use. Schema upgrades set unknown historical timestamps to zero. To inspect backlog age in seconds, run this query in SQLite.
+
+```sql
+SELECT state, COUNT(*), unixepoch() - MIN(NULLIF(received_at, 0)) AS oldest_seconds
+FROM admissions WHERE state != 'sent' GROUP BY state;
+```
+
 1. Stop the single dispatcher. Inspect aggregate counts and queue age. Never paste messages or identifiers into incident tickets.
-2. For 401 or 403, check the tenant, endpoint audience and role. For 429 or 5xx, wait for the partner's retry interval. The caller schedules each pass. Three transient failures move an item to review.
-3. Within an authorized console compare both identifiers and the Encounter subject. If either conflicts, leave the item in review. If records agree or neither exists, call `replay(db, message)` and then `dispatch(db, send)` with the same durable connection. Verify both response entries before resuming. The CLI discards its queue on exit.
+2. For 401 or 403, check the tenant, endpoint audience and role. For 429 or 5xx, wait for the partner's retry interval. The caller schedules each pass. Rerun the same command after at least one second for the first retry and two for the second. Three transient failures move an item to review.
+3. Within an authorized console compare both identifiers and the Encounter subject. If either conflicts, leave the item in review. If records agree or neither exists, call `replay(db, message)` and then `dispatch(db, send)` with the same durable connection. Verify both response entries before resuming. The CLI retains the queue. An unbound older queue with existing work must be reconciled before using a new file.
 4. For a mapping regression pause intake, preserve the database and revert to the previous mapping. Reconcile previously accepted resources with the partner before any correction.
 
 ## What changes in production?

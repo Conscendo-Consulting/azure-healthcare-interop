@@ -27,24 +27,27 @@ def parse(raw: str) -> Admission:
         event = hl7.parse(raw)
         if any(len(event.segments(name)) != 1 for name in ("MSH", "PID", "PV1")):
             raise InvalidAdmission("Expected one admission")
-        expected = {
-            "MSH.3": "ADT",
-            "MSH.4": "NORTH",
-            "MSH.9.1.1": "ADT",
-            "MSH.9.1.2": "A01",
-            "MSH.12": "2.5.1",
-            "PID.3.1.4": "NORTH",
-            "PID.3.1.5": "MR",
-            "PV1.2": "I",
-        }
-        if any(event[key] != value for key, value in expected.items()):
+        header = event["MSH"][0]
+        if (
+            str(header[3]) != "ADT"
+            or str(header[4]) != "NORTH"
+            or str(header[9]) not in {"ADT^A01", "ADT^A01^ADT_A01"}
+            or str(header[12]) != "2.5.1"
+            or str(event["PV1"][0][2]) != "I"
+        ):
             raise InvalidAdmission("Unsupported admission profile")
-        if len(event["PID"][0][3]) != 1:
-            raise InvalidAdmission("Ambiguous patient identifier")
-        values = [event[key] for key in ("MSH.10", "PID.3.1.1", "PV1.19.1.1")]
-        if not all(re.fullmatch(r"[A-Za-z0-9-]{1,48}", value) for value in values):
-            raise InvalidAdmission("Missing or invalid identifier")
-        return Admission(*values)
+
+        # A component lookup alone would silently discard repetitions and authorities.
+        message = str(header[10])
+        patient = str(event["PID"][0][3])
+        visit = str(event["PV1"][0][19])
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,48}", message):
+            raise InvalidAdmission("Expected one message identifier")
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,48}\^\^\^NORTH\^MR", patient):
+            raise InvalidAdmission("Expected one local medical record number")
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,48}(?:\^\^\^NORTH)?", visit):
+            raise InvalidAdmission("Expected one local visit identifier")
+        return Admission(message, patient.partition("^")[0], visit.partition("^")[0])
     except (IndexError, KeyError, hl7.exceptions.ParseException):
         raise InvalidAdmission("Malformed admission") from None
 

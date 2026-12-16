@@ -8,6 +8,11 @@ A hospital records an inpatient admission while its partner is offline. The same
 
 This Python sample accepts a narrow ADT^A01 feed and submits a FHIR R4 transaction. SQLite keeps the receipt and dispatch state together. The partner can be simulated locally or provisioned with Azure Health Data Services. All identifiers are synthetic.
 
+![Schedule admission retries by eligibility time](docs/architecture.svg)
+
+<details>
+<summary>Follow the workflow step by step</summary>
+
 ```mermaid
 flowchart TD
     A[HL7 v2.5.1 ADT] --> B{Profile valid?}
@@ -20,6 +25,8 @@ flowchart TD
     F -->|Conflict or exhausted retries| H[Manual review]
 ```
 
+</details>
+
 ## Run locally
 
 Use Python 3.12 and [uv](https://docs.astral.sh/uv/).
@@ -30,14 +37,21 @@ uv run python -m admissions
 uv run python -m pytest -q
 ```
 
-Expect a duplicate flag of `False`, one pending admission and then one sent admission. The CLI uses a fresh in-memory database for each walkthrough. [The restart test](tests/test_admissions.py) reopens a disk database after losing a response. For a durable queue pass a file connection to [initialize](admissions/outbox.py).
+The demo commits the transaction at a simulated partner, loses the response and reopens a temporary SQLite queue. The partner sees the same conditional creates again. The directory is removed on exit.
+
+```text
+Duplicate accepted as new: False
+After lost acknowledgement: {'pending': 1}
+After restart: {'sent': 1}
+Linked encounters: 1
+```
 
 | Source field | Interpretation |
 | --- | --- |
 | MSH-3 / MSH-4 | One trusted feed, ADT / NORTH |
 | MSH-9 / MSH-10 | A01 trigger and feed-local deduplication key |
 | PID-3 | One NORTH medical record number maps to Patient.identifier |
-| PV1-2 / PV1-19 | Inpatient class and local visit number map to Encounter |
+| PV1-2 / PV1-19 | Inpatient class and a single visit number, unqualified or assigned by NORTH, map to Encounter |
 | Encounter.subject | Bundle-local UUID referencing the Patient |
 
 ## Architecture decisions
@@ -47,5 +61,9 @@ Expect a duplicate flag of `False`, one pending admission and then one sent admi
 **02 · Make retry effects explicit.** No network request holds a database write lock. A crash can cause repeat delivery. Conditional creates use stable facility-specific identifiers, including when a new control ID arrives. This assumes exclusive ownership of both identifier namespaces. Reconcile pre-existing records before connecting a populated partner.
 
 **03 · Require affirmative confirmation.** [Delivery](admissions/partner.py) checks the transaction response and both entry statuses. R4B models check the shared R4 subset locally. The partner's R4 profiles and terminology rules still need separate validation. This example excludes corrections, transfers, discharge events and patient matching.
+
+## Further reading
+
+[Decision record](docs/decision-001.md) · [Threat model](docs/threat-model.md) · [Release notes](CHANGELOG.md) · [MIT and asset terms](NOTICE.md)
 
 [Deploy, operate and tear down](docs/operations.md) · [Engineering guide](AGENTS.md) · [conscendo](https://conscendoconsulting.com/)

@@ -1,6 +1,8 @@
 import argparse
+import csv
 import re
 import sqlite3
+import sys
 from contextlib import closing
 from functools import partial
 from pathlib import Path
@@ -17,7 +19,9 @@ from .outbox import (
     counts,
     dispatch,
     initialize,
+    originals,
     replay,
+    report,
     reviewed,
 )
 from .partner import deliver
@@ -88,7 +92,39 @@ def main() -> None:
         action="store_true",
         help="Requeue every reviewed item in --queue",
     )
+    requeue.add_argument(
+        "--report",
+        action="store_true",
+        help="Print every admission and conflict in --queue as CSV",
+    )
+    requeue.add_argument(
+        "--inspect",
+        metavar="MESSAGE",
+        help="Print the stored messages for one ID. Output contains identifiers",
+    )
     args = parser.parse_args()
+    if args.report or args.inspect:
+        if args.fhir or not args.queue or not args.queue.is_file():
+            parser.error("Reports need an existing --queue file and no --fhir")
+        with closing(sqlite3.connect(args.queue)) as db:
+            initialize(db)
+            if args.report:
+                columns = (
+                    "facility,message,state,attempts,received_at,sent_at,age_seconds"
+                )
+                writer = csv.DictWriter(
+                    sys.stdout, columns.split(","), lineterminator="\n"
+                )
+                writer.writeheader()
+                writer.writerows(report(db))
+                return
+            found = originals(db, args.inspect)
+            if not found:
+                parser.error("No stored message with that ID")
+            for label, raw in found:
+                print(label)
+                print(raw.replace("\r", "\n"))
+        return
     if args.replay or args.replay_all:
         if args.fhir or not args.queue or not args.queue.is_file():
             parser.error("Replay needs an existing --queue file and no --fhir")
@@ -117,7 +153,10 @@ def main() -> None:
             bind_partner(db, args.fhir)
         except Conflict as error:
             parser.error(str(error))
-        accept(db, parse(SAMPLE))
+        try:
+            accept(db, parse(SAMPLE))
+        except Conflict as error:
+            parser.error(str(error))
         token = AzureCliCredential().get_token(f"{args.fhir}/.default")
         with httpx.Client(
             base_url=args.fhir,

@@ -16,7 +16,11 @@ A remote commit and a local acknowledgment cannot be one SQLite transaction. Sen
 
 Validate the processing ID before deduplication so a training message cannot reserve a production control ID. A decoding failure can follow a successful partner commit. Isolate that admission for manual reconciliation while the rest of the batch continues.
 
+Keep each accepted message as received, and save a conflicting one before rejecting it, so an analyst can compare the two. Ignore only MSH-7 when comparing, since a sender may restamp a retransmission. Record the message ID in `meta.source` on new FHIR resources. A matched conditional create leaves the existing source unchanged.
+
 ## Tradeoffs
+
+The queue now holds whole messages. In a real feed they carry patient information, so the file needs the protection and retention rules of a clinical record.
 
 A leased queue supports multiple consumers but would obscure the single-dispatcher failure sequence. A file-backed queue can demonstrate process recovery without cloud resources. Use separate, paced workers and partner-specific retry windows before scaling.
 

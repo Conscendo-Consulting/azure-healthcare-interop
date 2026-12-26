@@ -8,7 +8,8 @@ The example uses synthetic data. Treat caller input and responses from external 
 | Unintended destination | Bind each new queue to one origin and reject unbound backlogs | Verify the partner and Entra tenant before first use |
 | Ambiguous patient link | Require a single result per identifier and a subject at the configured FHIR base | Reconcile paginated results and external references before replay |
 | Lost acknowledgment | Conditional creates with stable keys, then a read-back of any existing Encounter and its patient | Verify the actual patient link before replaying a conflict |
-| Exposure of local records | Synthetic input and aggregate status output | Protect database files, backups and access logs |
+| Exposure of local records | Synthetic input. Reports omit patient and visit identifiers, and only `--inspect` prints stored messages | Encrypt and restrict the database and its backups, set retention and audit who inspects |
+| Changed message reuses an ID | Compare content apart from MSH-7 and keep both messages | Resolve each conflict with the sending facility |
 
 ## Verification
 

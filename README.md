@@ -17,7 +17,9 @@ This Python sample accepts a narrow ADT^A01 feed and submits a FHIR R4 transacti
 flowchart TD
     A[HL7 v2.5.1 ADT] --> B{Profile valid?}
     B -->|No| C[Reject before acknowledgment]
-    B -->|Yes| D[SQLite inbox and outbox]
+    B -->|Yes| K{Same ID, different content?}
+    K -->|Yes| L[Save conflict for an analyst]
+    K -->|No| D[SQLite inbox and outbox]
     D --> E[Single dispatcher]
     E --> F[Patient and Encounter transaction]
     F -->|Confirmed and linked to this patient| G[Sent]
@@ -54,9 +56,17 @@ Linked encounters: 1
 | PV1-2 / PV1-19 | Inpatient class and a single visit number, unqualified or assigned by NORTH, map to Encounter |
 | Encounter.subject | Bundle-local UUID referencing the Patient |
 
+## Reconcile after an outage
+
+```bash
+uv run python -m admissions --queue partner.sqlite --report
+```
+
+The report lists each accepted admission and saved conflict with its state and age. It shows message IDs and omits patient and visit identifiers. Match it to the sending facility's log message by message, because equal totals can hide one missing and one duplicated.
+
 ## Architecture decisions
 
-**01 · Commit before acknowledgment.** [Mapping](admissions/mapping.py) extracts only the supported fields. The normalized message ID, patient and visit are saved together. Reusing an ID with different mapped fields raises Conflict. A second visit for the same patient is valid. Transport framing, ACK messages and sender authentication belong to the upstream interface engine.
+**01 · Commit before acknowledgment.** [Mapping](admissions/mapping.py) extracts only the supported fields. The normalized message ID, patient and visit are saved with the message as received. Reusing an ID with different content, apart from the MSH-7 timestamp, saves the new message for review and raises Conflict. A second visit for the same patient is valid. Transport framing, ACK messages and sender authentication belong to the upstream interface engine.
 
 **02 · Make retry effects explicit.** No network request holds a database write lock. A crash can cause repeat delivery. Conditional creates use stable facility-specific identifiers, including when a new control ID arrives. This assumes exclusive ownership of both identifier namespaces. Reconcile pre-existing records before connecting a populated partner.
 

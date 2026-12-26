@@ -1,5 +1,6 @@
 """A durable inbox and delivery queue for a single dispatcher."""
 
+import hashlib
 import random
 import sqlite3
 import time
@@ -55,6 +56,18 @@ def initialize(db: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS ready ON admissions(state, eligible_at);
         CREATE INDEX IF NOT EXISTS by_visit ON admissions(visit);
+        CREATE TABLE IF NOT EXISTS events (
+            message TEXT PRIMARY KEY,
+            raw TEXT NOT NULL,
+            digest TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS conflicts (
+            message TEXT NOT NULL,
+            raw TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            received_at INTEGER NOT NULL,
+            PRIMARY KEY (message, digest)
+        );
     """)
 
 
@@ -71,28 +84,60 @@ def bind_partner(db: sqlite3.Connection, origin: str) -> None:
         db.execute("INSERT INTO destination VALUES (?)", (origin,))
 
 
+def _digest(raw: str) -> str:
+    """Fingerprint a message without MSH-7, which a sender may restamp on retry."""
+    header, separator, rest = raw.rstrip("\r").partition("\r")
+    fields = header.split("|")
+    if len(fields) > 6:
+        fields[6] = ""
+    return hashlib.sha256(("|".join(fields) + separator + rest).encode()).hexdigest()
+
+
 def accept(db: sqlite3.Connection, event: Admission, *, now: int | None = None) -> bool:
-    """Commit before acknowledging. Identical normalized retries are harmless."""
+    """Commit before acknowledging. A repeat of the same content is harmless.
+
+    A conflicting message is saved for an analyst before Conflict is raised.
+    """
+    stamp = int(time.time()) if now is None else now
+    digest = _digest(event.raw) if event.raw else ""
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
             "SELECT patient, visit FROM admissions WHERE message=?", (event.message,)
         ).fetchone()
-        if row == (event.patient, event.visit):
+        original = db.execute(
+            "SELECT digest FROM events WHERE message=?", (event.message,)
+        ).fetchone()
+        # Queues from earlier releases kept no events, so only fields can be compared.
+        unchanged = not (digest and original) or original == (digest,)
+        if row == (event.patient, event.visit) and unchanged:
             return False
-        if (
+        conflict = (
             row
             or db.execute(
                 "SELECT 1 FROM admissions WHERE visit=? AND patient<>?",
                 (event.visit, event.patient),
             ).fetchone()
-        ):
-            raise Conflict("Quarantine conflicting admission")
-        stamp = int(time.time()) if now is None else now
-        db.execute(
-            "INSERT INTO admissions(message, patient, visit, received_at, eligible_at) VALUES (?, ?, ?, ?, ?)",
-            (event.message, event.patient, event.visit, stamp, stamp),
         )
+        if conflict:
+            if event.raw:
+                db.execute(
+                    "INSERT OR IGNORE INTO conflicts VALUES (?, ?, ?, ?)",
+                    (event.message, event.raw, digest, stamp),
+                )
+        else:
+            db.execute(
+                "INSERT INTO admissions(message, patient, visit, received_at, eligible_at) VALUES (?, ?, ?, ?, ?)",
+                (event.message, event.patient, event.visit, stamp, stamp),
+            )
+            if event.raw:
+                db.execute(
+                    "INSERT INTO events VALUES (?, ?, ?)",
+                    (event.message, event.raw, digest),
+                )
+    # Raise outside the transaction so the saved conflict is not rolled back.
+    if conflict:
+        raise Conflict("Quarantine conflicting admission")
     return True
 
 
@@ -161,3 +206,36 @@ def reviewed(db: sqlite3.Connection) -> list[str]:
 
 def counts(db: sqlite3.Connection) -> dict[str, int]:
     return dict(db.execute("SELECT state, COUNT(*) FROM admissions GROUP BY state"))
+
+
+def report(db: sqlite3.Connection, *, now: int | None = None) -> list[dict]:
+    """One row per accepted admission and saved conflict, without identifiers."""
+    tick = int(time.time()) if now is None else now
+    rows = db.execute("""
+        SELECT message, state, attempts, received_at, sent_at FROM admissions
+        ORDER BY rowid
+    """).fetchall()
+    rows += db.execute("""
+        SELECT message, 'conflict', 0, received_at, NULL FROM conflicts ORDER BY rowid
+    """).fetchall()
+    return [
+        {
+            "facility": "NORTH",
+            "message": message,
+            "state": state,
+            "attempts": attempts,
+            "received_at": received or None,
+            "sent_at": sent,
+            "age_seconds": tick - received if state != "sent" and received else None,
+        }
+        for message, state, attempts, received, sent in rows
+    ]
+
+
+def originals(db: sqlite3.Connection, message: str) -> list[tuple[str, str]]:
+    """Stored messages under one ID, for an authorized analyst."""
+    found = []
+    for label, table in (("Received", "events"), ("Conflicting", "conflicts")):
+        query = f"SELECT raw FROM {table} WHERE message=? ORDER BY rowid"
+        found += [(label, raw) for (raw,) in db.execute(query, (message,))]
+    return found

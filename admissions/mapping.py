@@ -1,7 +1,7 @@
 """Accept the agreed ADT subset and produce a FHIR R4 transaction."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import urlencode
 from uuid import NAMESPACE_URL, uuid5
 
@@ -18,6 +18,8 @@ class Admission:
     message: str
     patient: str
     visit: str
+    # The message as received. Excluded from equality and never logged.
+    raw: str = field(default="", compare=False, repr=False)
 
 
 def parse(raw: str) -> Admission:
@@ -48,7 +50,9 @@ def parse(raw: str) -> Admission:
             raise InvalidAdmission("Expected one local medical record number")
         if not re.fullmatch(r"[A-Za-z0-9-]{1,48}(?:\^\^\^NORTH)?", visit):
             raise InvalidAdmission("Expected one local visit identifier")
-        return Admission(message, patient.partition("^")[0], visit.partition("^")[0])
+        return Admission(
+            message, patient.partition("^")[0], visit.partition("^")[0], raw
+        )
     except (IndexError, KeyError, hl7.exceptions.ParseException):
         raise InvalidAdmission("Malformed admission") from None
 
@@ -61,6 +65,7 @@ def transaction(event: Admission) -> dict:
             "fullUrl": f"urn:uuid:{uuid5(NAMESPACE_URL, identity)}",
             "resource": {
                 "resourceType": kind,
+                "meta": {"source": source},
                 "identifier": [{"system": system, "value": value}],
                 **fields,
             },
@@ -71,6 +76,8 @@ def transaction(event: Admission) -> dict:
             },
         }
 
+    # A matched conditional create keeps the source that first created the record.
+    source = f"https://north.example.org/message#{event.message}"
     patient = entry("Patient", event.patient)
     encounter = entry(
         "Encounter",

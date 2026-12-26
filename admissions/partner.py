@@ -93,7 +93,12 @@ def _confirm_link(client: httpx.Client, bundle: dict) -> Outcome:
             return failure
         try:
             result = response.json()
-            (match,) = result["entry"]
+            # A server may add warnings beside the matches.
+            (match,) = [
+                item
+                for item in result["entry"]
+                if item.get("search", {}).get("mode") != "outcome"
+            ]
             resource = match["resource"]
             system, value = identifier.split("|", 1)
             if not (

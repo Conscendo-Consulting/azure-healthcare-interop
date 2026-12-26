@@ -33,12 +33,16 @@ SELECT state, COUNT(*), unixepoch() - MIN(NULLIF(received_at, 0)) AS oldest_seco
 FROM admissions WHERE state != 'sent' GROUP BY state;
 ```
 
-1. Stop the single dispatcher. Inspect aggregate counts and queue age. Never paste messages or identifiers into incident tickets.
+1. Stop the single dispatcher. Run `uv run python -m admissions --queue partner.sqlite --report` and check states, conflicts and the oldest age. Never paste messages or identifiers into incident tickets.
 2. A 401 or 403 stops the pass and leaves work pending. Check the tenant, endpoint audience and role, then rerun. For 429, 5xx or an unreachable partner, the items stay pending and waits grow to five minutes, or longer when the partner sends `Retry-After` as seconds or an HTTP date (up to one hour). At the five-minute cap, retries vary by up to five seconds. A pass succeeds when no pending or review items remain, regardless of how many were sent. The caller schedules each pass, so run the command again periodically. An item moves to review after 100 transient failures.
 3. Within an authorized console compare both identifiers and the Encounter subject. If either conflicts, leave the item in review. If records agree or neither exists, requeue with `uv run python -m admissions --queue partner.sqlite --replay <message>` and run the delivery command again. After a long outage, `--replay-all` requeues every reviewed item, so first confirm that none needs correction. The CLI retains the queue. An unbound older queue with existing work must be reconciled before using a new file.
+For a conflict, an authorized analyst runs `--inspect <message>` to compare the stored messages, then corrects the source feed and sends the corrected admission under a new message ID. The output contains identifiers, so do not redirect it to logs or tickets. The saved conflict stays in the report as a record.
+
 4. For a mapping regression pause intake, preserve the database and revert to the previous mapping. Reconcile previously accepted resources with the partner before any correction.
 
 ## Upgrade and recovery
+
+Upgrading adds tables for received and conflicting messages. Admissions accepted earlier have no stored message, so their retries are compared by ID, patient and visit only.
 
 The sample expects MSH-11 to be exactly `P` even for synthetic fixtures. Route training and debugging feeds to separate environments upstream. Before reusing an older queue, reconcile any mixed-mode history against the source feed. The queue does not retain the original processing ID.
 

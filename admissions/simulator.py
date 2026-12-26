@@ -1,8 +1,9 @@
-"""Offline partner for the two conditional creates used in this exercise."""
+"""Offline partner for the conditional creates and searches used here."""
 
 import json
 import sqlite3
 from urllib.parse import parse_qs
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 
@@ -15,7 +16,30 @@ class Partner:
             "CREATE TABLE IF NOT EXISTS encounters (id TEXT PRIMARY KEY, patient TEXT NOT NULL)"
         )
 
+    def search(self, request: httpx.Request) -> httpx.Response:
+        identifier = request.url.params["identifier"]
+        kind = request.url.path.strip("/")
+        if kind == "Patient":
+            row = self.db.execute(
+                "SELECT id FROM patients WHERE id=?", (identifier,)
+            ).fetchone()
+            resource = row and {"id": _resource_id(row[0])}
+        else:
+            row = self.db.execute(
+                "SELECT patient FROM encounters WHERE id=?", (identifier,)
+            ).fetchone()
+            resource = row and {
+                "id": _resource_id(identifier),
+                "subject": {"reference": f"Patient/{_resource_id(row[0])}"},
+            }
+        found = [{"resource": {"resourceType": kind, **resource}}] if resource else []
+        return httpx.Response(
+            200, json={"resourceType": "Bundle", "type": "searchset", "entry": found}
+        )
+
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return self.search(request)
         patient, visit = json.loads(request.content)["entry"]
         if visit["resource"]["subject"]["reference"] != patient["fullUrl"]:
             return httpx.Response(422)
@@ -23,12 +47,8 @@ class Partner:
             parse_qs(item["request"]["ifNoneExist"])["identifier"][0]
             for item in (patient, visit)
         )
+        # FHIR conditional create ignores the body when a match exists.
         with self.db:
-            existing = self.db.execute(
-                "SELECT patient FROM encounters WHERE id=?", (visit_id,)
-            ).fetchone()
-            if existing and existing != (patient_id,):
-                return httpx.Response(409)
             created = self.db.execute(
                 "INSERT OR IGNORE INTO patients VALUES (?)", (patient_id,)
             )
@@ -50,3 +70,7 @@ class Partner:
                 ],
             },
         )
+
+
+def _resource_id(identifier: str) -> str:
+    return uuid5(NAMESPACE_URL, identifier).hex

@@ -7,8 +7,18 @@ import pytest
 
 from admissions.__main__ import SAMPLE
 from admissions.mapping import Admission, InvalidAdmission, parse, transaction
-from admissions.outbox import Conflict, accept, counts, dispatch, initialize, replay
+from admissions.outbox import (
+    MAX_ATTEMPTS,
+    MAX_WAIT,
+    Conflict,
+    accept,
+    counts,
+    dispatch,
+    initialize,
+    replay,
+)
 from admissions.partner import deliver
+from admissions.simulator import Partner
 
 
 @pytest.fixture
@@ -80,10 +90,11 @@ def test_restart_after_lost_acknowledgement(tmp_path):
         assert counts(db) == {"sent": 1}
 
 
-def test_manual_replay_after_three_failures(db):
+def test_manual_replay_after_retries_are_exhausted(db):
     start = db.execute("SELECT received_at FROM admissions").fetchone()[0]
-    for offset in (0, 1, 3):
-        dispatch(db, lambda _: "retry", now=start + offset)
+    for attempt in range(MAX_ATTEMPTS):
+        assert counts(db) == {"pending": 1}
+        dispatch(db, lambda _: "retry", now=start + attempt * MAX_WAIT)
     assert counts(db) == {"review": 1}
     dispatch(db, lambda _: pytest.fail("No automatic replay"))
     replay(db, "M1")
@@ -93,7 +104,8 @@ def test_manual_replay_after_three_failures(db):
 
 
 @pytest.mark.parametrize(
-    "status,outcome", [(401, "review"), (429, "retry"), (503, "retry"), (200, "review")]
+    "status,outcome",
+    [(401, "blocked"), (429, "retry"), (503, "retry"), (200, "review")],
 )
 def test_http_failure_or_incomplete_response(status, outcome):
     transport = httpx.MockTransport(lambda _: httpx.Response(status, json={}))
@@ -211,7 +223,6 @@ def test_nonproduction_messages_cannot_claim_a_control_id(mode):
 
 
 def test_corrupt_acknowledgement_does_not_block_later_work(tmp_path):
-    from admissions.simulator import Partner
 
     path = tmp_path / "queue.sqlite"
     with (
@@ -239,3 +250,126 @@ def test_corrupt_acknowledgement_does_not_block_later_work(tmp_path):
         assert queue.execute(
             "SELECT message, state, attempts FROM admissions ORDER BY message"
         ).fetchall() == [("M1", "review", 1), ("M2", "sent", 1)]
+
+
+def through(queue, handler, now):
+    with httpx.Client(
+        base_url="https://partner.invalid", transport=httpx.MockTransport(handler)
+    ) as client:
+        return dispatch(queue, lambda bundle: deliver(client, bundle), now=now)
+
+
+def state(queue):
+    return queue.execute(
+        "SELECT state, attempts, eligible_at FROM admissions WHERE message='M1'"
+    ).fetchone()
+
+
+def test_partner_outage_does_not_flood_manual_review(db):
+    start = db.execute("SELECT received_at FROM admissions").fetchone()[0]
+
+    def down(request):
+        raise httpx.ConnectError("partner offline")
+
+    for tick in range(3600):
+        through(db, down, start + tick)
+    assert counts(db) == {"pending": 1}
+    assert state(db)[1] < 30  # Waits grow instead of hammering the partner.
+    with closing(sqlite3.connect(":memory:")) as remote:
+        through(db, Partner(remote), start + 3600 + 300)
+    assert counts(db) == {"sent": 1}
+
+
+@pytest.mark.parametrize(
+    "header,wait", [("120", 120), ("999999", 3600), ("soon", 1), ("-5", 1)]
+)
+def test_partner_retry_after_is_honored_within_a_cap(db, header, wait):
+    start = db.execute("SELECT received_at FROM admissions").fetchone()[0]
+    through(db, lambda _: httpx.Response(429, headers={"Retry-After": header}), start)
+    assert state(db) == ("pending", 1, start + wait)
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_authorization_failure_stops_the_pass_and_keeps_work(db, status):
+    accept(db, Admission("M2", "P1", "V2"))
+    calls = []
+
+    def refuse(request):
+        calls.append(request)
+        return httpx.Response(status)
+
+    start = db.execute("SELECT MAX(received_at) FROM admissions").fetchone()[0]
+    assert through(db, refuse, start) is False
+    assert len(calls) == 1
+    assert counts(db) == {"pending": 2}
+    assert state(db)[1] == 0
+
+
+@pytest.mark.parametrize("owner,expected", [("P1", "sent"), ("someone-else", "review")])
+def test_existing_encounter_must_belong_to_the_same_patient(db, owner, expected):
+    with closing(sqlite3.connect(":memory:")) as remote:
+        partner = Partner(remote)
+        with remote:
+            remote.execute(
+                "INSERT INTO encounters VALUES (?, ?)",
+                (
+                    "https://north.example.org/encounter|V1",
+                    f"https://north.example.org/patient|{owner}",
+                ),
+            )
+        through(db, partner, 2_000_000_000)
+    assert counts(db) == {expected: 1}
+
+
+@pytest.mark.parametrize(
+    "reply,expected",
+    [
+        (httpx.Response(503), "pending"),
+        (httpx.Response(200, json={}), "review"),
+        (httpx.Response(200, json={"entry": []}), "review"),
+    ],
+)
+def test_unverified_existing_encounter_is_never_marked_sent(db, reply, expected):
+    def partner(request):
+        if request.method == "GET":
+            return reply
+        return httpx.Response(
+            200,
+            json={
+                "resourceType": "Bundle",
+                "type": "transaction-response",
+                "entry": [
+                    {"response": {"status": "200 OK"}},
+                    {"response": {"status": "200 OK"}},
+                ],
+            },
+        )
+
+    through(db, partner, 2_000_000_000)
+    assert counts(db) == {expected: 1}
+
+
+def test_reviewed_items_can_be_requeued_from_the_command_line(
+    tmp_path, monkeypatch, capsys
+):
+    from admissions.__main__ import main
+
+    path = tmp_path / "queue.sqlite"
+    with closing(sqlite3.connect(path)) as queue:
+        initialize(queue)
+        for number in (1, 2, 3):
+            accept(queue, Admission(f"M{number}", "P1", f"V{number}"), now=1)
+        dispatch(queue, lambda _: "review", now=1)
+
+    def run(*arguments):
+        monkeypatch.setattr(
+            "sys.argv", ["admissions", "--queue", str(path), *arguments]
+        )
+        main()
+
+    run("--replay", "M2")
+    assert "{'pending': 1, 'review': 2}" in capsys.readouterr().out
+    run("--replay-all")
+    assert "{'pending': 3}" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        run("--replay", "missing")

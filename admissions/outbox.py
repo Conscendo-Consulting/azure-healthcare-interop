@@ -1,5 +1,7 @@
 """A durable inbox and delivery queue for a single dispatcher."""
 
+import hashlib
+import os
 import random
 import sqlite3
 import time
@@ -55,6 +57,29 @@ def initialize(db: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS ready ON admissions(state, eligible_at);
         CREATE INDEX IF NOT EXISTS by_visit ON admissions(visit);
+        CREATE TABLE IF NOT EXISTS events (
+            message TEXT PRIMARY KEY,
+            raw TEXT NOT NULL,
+            digest TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS conflict_links (
+            message TEXT NOT NULL,
+            original TEXT NOT NULL,
+            PRIMARY KEY (message, original)
+        );
+        CREATE TABLE IF NOT EXISTS inspections (
+            inspected_at INTEGER NOT NULL,
+            actor TEXT NOT NULL,
+            message TEXT NOT NULL,
+            records INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS conflicts (
+            message TEXT NOT NULL,
+            raw TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            received_at INTEGER NOT NULL,
+            PRIMARY KEY (message, digest)
+        );
     """)
 
 
@@ -71,28 +96,68 @@ def bind_partner(db: sqlite3.Connection, origin: str) -> None:
         db.execute("INSERT INTO destination VALUES (?)", (origin,))
 
 
+def _digest(raw: str) -> str:
+    """Fingerprint a message without MSH-7, which a sender may restamp on retry."""
+    header, separator, rest = raw.rstrip("\r").partition("\r")
+    fields = header.split("|")
+    if len(fields) > 6:
+        fields[6] = ""
+    return hashlib.sha256(("|".join(fields) + separator + rest).encode()).hexdigest()
+
+
 def accept(db: sqlite3.Connection, event: Admission, *, now: int | None = None) -> bool:
-    """Commit before acknowledging. Identical normalized retries are harmless."""
+    """Commit before acknowledging. A repeat of the same content is harmless.
+
+    A conflicting message is saved for an analyst before Conflict is raised.
+    """
+    stamp = int(time.time()) if now is None else now
+    digest = _digest(event.raw) if event.raw else ""
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
             "SELECT patient, visit FROM admissions WHERE message=?", (event.message,)
         ).fetchone()
-        if row == (event.patient, event.visit):
+        original = db.execute(
+            "SELECT digest FROM events WHERE message=?", (event.message,)
+        ).fetchone()
+        # Queues from earlier releases kept no events, so only fields can be compared.
+        unchanged = not (digest and original) or original == (digest,)
+        if row == (event.patient, event.visit) and unchanged:
             return False
-        if (
-            row
-            or db.execute(
-                "SELECT 1 FROM admissions WHERE visit=? AND patient<>?",
-                (event.visit, event.patient),
-            ).fetchone()
-        ):
-            raise Conflict("Quarantine conflicting admission")
-        stamp = int(time.time()) if now is None else now
-        db.execute(
-            "INSERT INTO admissions(message, patient, visit, received_at, eligible_at) VALUES (?, ?, ?, ?, ?)",
-            (event.message, event.patient, event.visit, stamp, stamp),
-        )
+        owner = db.execute(
+            "SELECT message FROM admissions WHERE visit=? AND patient<>? ORDER BY rowid LIMIT 1",
+            (event.visit, event.patient),
+        ).fetchone()
+        # A rejected ID stays reserved even when a correction changes the visit.
+        reserved = db.execute(
+            "SELECT 1 FROM conflict_links WHERE message=? UNION ALL SELECT 1 FROM conflicts WHERE message=? LIMIT 1",
+            (event.message, event.message),
+        ).fetchone()
+        conflict = row or owner or reserved
+        if conflict:
+            if owner:
+                db.execute(
+                    "INSERT OR IGNORE INTO conflict_links VALUES (?, ?)",
+                    (event.message, owner[0]),
+                )
+            if event.raw:
+                db.execute(
+                    "INSERT OR IGNORE INTO conflicts VALUES (?, ?, ?, ?)",
+                    (event.message, event.raw, digest, stamp),
+                )
+        else:
+            db.execute(
+                "INSERT INTO admissions(message, patient, visit, received_at, eligible_at) VALUES (?, ?, ?, ?, ?)",
+                (event.message, event.patient, event.visit, stamp, stamp),
+            )
+            if event.raw:
+                db.execute(
+                    "INSERT INTO events VALUES (?, ?, ?)",
+                    (event.message, event.raw, digest),
+                )
+    # Raise outside the transaction so the saved conflict is not rolled back.
+    if conflict:
+        raise Conflict("Quarantine conflicting admission")
     return True
 
 
@@ -161,3 +226,58 @@ def reviewed(db: sqlite3.Connection) -> list[str]:
 
 def counts(db: sqlite3.Connection) -> dict[str, int]:
     return dict(db.execute("SELECT state, COUNT(*) FROM admissions GROUP BY state"))
+
+
+def report(db: sqlite3.Connection, *, now: int | None = None) -> list[dict]:
+    """Include message IDs and omit patient IDs, visit IDs and message bodies."""
+    tick = int(time.time()) if now is None else now
+    rows = db.execute("""
+        SELECT message, state, attempts, received_at, sent_at FROM admissions
+        ORDER BY rowid
+    """).fetchall()
+    rows += db.execute("""
+        SELECT message, 'conflict', 0, received_at, NULL FROM conflicts ORDER BY rowid
+    """).fetchall()
+    return [
+        {
+            "facility": "NORTH",
+            "message": message,
+            "state": state,
+            "attempts": attempts,
+            "received_at": received or None,
+            "sent_at": sent,
+            "age_seconds": tick - received if state != "sent" and received else None,
+        }
+        for message, state, attempts, received, sent in rows
+    ]
+
+
+def originals(db: sqlite3.Connection, message: str) -> list[tuple[str, str]]:
+    """Commit a local audit record before returning any message to the CLI."""
+    actor = f"uid:{os.getuid()}" if hasattr(os, "getuid") else os.getlogin()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        found = db.execute(
+            """
+            SELECT a.message, e.raw FROM admissions a
+            LEFT JOIN events e ON e.message=a.message
+            WHERE a.message=? OR a.message IN (
+                SELECT original FROM conflict_links WHERE message=?
+            ) ORDER BY a.rowid
+        """,
+            (message, message),
+        ).fetchall()
+        records = [
+            (f"Received {key}", raw or "[Original unavailable]") for key, raw in found
+        ]
+        records.extend(
+            ("Conflicting", raw)
+            for (raw,) in db.execute(
+                "SELECT raw FROM conflicts WHERE message=? ORDER BY rowid", (message,)
+            )
+        )
+        db.execute(
+            "INSERT INTO inspections VALUES (unixepoch(), ?, ?, ?)",
+            (actor, message, len(records)),
+        )
+    return records

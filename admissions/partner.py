@@ -75,6 +75,29 @@ def _failure(response: httpx.Response) -> Outcome | None:
     return None
 
 
+def _search_match(result: dict) -> dict:
+    """Only informational and warning outcomes can accompany a single match."""
+    matches = []
+    for item in result["entry"]:
+        if item.get("search", {}).get("mode") != "outcome":
+            matches.append(item)
+            continue
+        outcome = item["resource"]
+        issues = outcome["issue"]
+        if (
+            outcome["resourceType"] != "OperationOutcome"
+            or not isinstance(issues, list)
+            or not issues
+            or any(
+                issue["severity"] not in {"information", "warning"} or not issue["code"]
+                for issue in issues
+            )
+        ):
+            raise ValueError("Unconfirmed search result")
+    (match,) = matches
+    return match
+
+
 def _confirm_link(client: httpx.Client, bundle: dict) -> Outcome:
     """Read both records back and check the encounter belongs to this patient."""
     found = []
@@ -93,7 +116,7 @@ def _confirm_link(client: httpx.Client, bundle: dict) -> Outcome:
             return failure
         try:
             result = response.json()
-            (match,) = result["entry"]
+            match = _search_match(result)
             resource = match["resource"]
             system, value = identifier.split("|", 1)
             if not (

@@ -1,6 +1,8 @@
 import argparse
+import csv
 import re
 import sqlite3
+import sys
 from contextlib import closing
 from functools import partial
 from pathlib import Path
@@ -17,7 +19,9 @@ from .outbox import (
     counts,
     dispatch,
     initialize,
+    originals,
     replay,
+    report,
     reviewed,
 )
 from .partner import deliver
@@ -68,6 +72,14 @@ def simulate(directory: Path) -> None:
                 raise SystemExit("Reconciliation failed")
 
 
+def _visible(segment: str) -> str:
+    """Show control characters as text so a message cannot drive the terminal."""
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode()
+        for char in segment
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -88,7 +100,44 @@ def main() -> None:
         action="store_true",
         help="Requeue every reviewed item in --queue",
     )
+    requeue.add_argument(
+        "--report",
+        action="store_true",
+        help="Print CSV with message IDs, excluding patient and visit IDs",
+    )
+    requeue.add_argument(
+        "--inspect",
+        metavar="MESSAGE",
+        help="Audit the lookup and print linked messages containing identifiers",
+    )
     args = parser.parse_args()
+    if args.report or args.inspect:
+        if args.fhir or not args.queue or not args.queue.is_file():
+            parser.error("Reports need an existing --queue file and no --fhir")
+        with closing(sqlite3.connect(args.queue)) as db:
+            initialize(db)
+            if args.report:
+                columns = (
+                    "facility,message,state,attempts,received_at,sent_at,age_seconds"
+                )
+                writer = csv.DictWriter(
+                    sys.stdout, columns.split(","), lineterminator="\n"
+                )
+                writer.writeheader()
+                writer.writerows(report(db))
+                return
+            if not re.fullmatch(r"[A-Za-z0-9-]{1,48}", args.inspect):
+                parser.error("Invalid message ID")
+            try:
+                found = originals(db, args.inspect)
+            except (OSError, sqlite3.Error):
+                parser.error("Cannot complete audited inspection")
+            if not found:
+                parser.error("No stored message with that ID")
+            for label, raw in found:
+                print(label)
+                print(*map(_visible, raw.split("\r")), sep="\n")
+        return
     if args.replay or args.replay_all:
         if args.fhir or not args.queue or not args.queue.is_file():
             parser.error("Replay needs an existing --queue file and no --fhir")
@@ -117,7 +166,10 @@ def main() -> None:
             bind_partner(db, args.fhir)
         except Conflict as error:
             parser.error(str(error))
-        accept(db, parse(SAMPLE))
+        try:
+            accept(db, parse(SAMPLE))
+        except Conflict as error:
+            parser.error(str(error))
         token = AzureCliCredential().get_token(f"{args.fhir}/.default")
         with httpx.Client(
             base_url=args.fhir,

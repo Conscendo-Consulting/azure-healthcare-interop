@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added mock-provider Terraform tests for the FHIR role scope and token audience.
+
 ## 0.2.1
 
 - Require exactly `P` in MSH-11 before reserving an admission identifier.

@@ -1,5 +1,10 @@
 """FHIR delivery without logging clinical content."""
 
+import math
+import re
+import time
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs
 
 import httpx
@@ -48,10 +53,23 @@ def _failure(response: httpx.Response) -> Outcome | None:
     if response.status_code in (401, 403):
         return "blocked"
     if response.status_code in (408, 429) or response.status_code >= 500:
-        wait = response.headers.get("Retry-After", "")
-        if wait.isdecimal():
-            return RetryAfter(min(int(wait), MAX_RETRY_AFTER))
-        return "retry"
+        wait = response.headers.get("Retry-After", "").strip()
+        if not wait:
+            return "retry"
+        try:
+            if wait.isascii() and wait.isdecimal():
+                digits = wait.lstrip("0") or "0"
+                if len(digits) > len(str(MAX_RETRY_AFTER)):
+                    return RetryAfter(MAX_RETRY_AFTER)
+                seconds = int(digits)
+            else:
+                date = parsedate_to_datetime(wait)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=UTC)
+                seconds = math.ceil(date.timestamp() - time.time())
+        except (ValueError, OverflowError, OSError):
+            return "retry"
+        return RetryAfter(max(0, min(seconds, MAX_RETRY_AFTER)))
     if response.status_code != 200:
         return "review"
     return None
@@ -74,17 +92,34 @@ def _confirm_link(client: httpx.Client, bundle: dict) -> Outcome:
         if failure := _failure(response):
             return failure
         try:
-            (resource,) = [
-                item["resource"]
-                for item in response.json()["entry"]
-                if item["resource"]["resourceType"] == kind
-            ]
+            result = response.json()
+            (match,) = result["entry"]
+            resource = match["resource"]
+            system, value = identifier.split("|", 1)
+            if not (
+                result["resourceType"] == "Bundle"
+                and result["type"] == "searchset"
+                and result.get("total", 1) == 1
+                and not any(
+                    link["relation"] == "next" for link in result.get("link", [])
+                )
+                and match.get("search", {}).get("mode", "match") == "match"
+                and resource["resourceType"] == kind
+                and re.fullmatch(r"[A-Za-z0-9.-]{1,64}", resource["id"])
+                and any(
+                    item.get("system") == system and item.get("value") == value
+                    for item in resource["identifier"]
+                )
+            ):
+                return "review"
             found.append(resource)
         except (ValueError, TypeError, KeyError, AttributeError):
             return "review"
     patient, encounter = found
     try:
-        linked = encounter["subject"]["reference"].split("/")[-2:]
-        return "sent" if linked == ["Patient", patient["id"]] else "review"
-    except (TypeError, KeyError, AttributeError):
+        reference = encounter["subject"]["reference"]
+        relative = f"Patient/{patient['id']}"
+        absolute = str(client.base_url.join(relative))
+        return "sent" if reference in (relative, absolute) else "review"
+    except (TypeError, KeyError):
         return "review"

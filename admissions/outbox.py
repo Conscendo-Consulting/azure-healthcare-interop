@@ -1,5 +1,6 @@
 """A durable inbox and delivery queue for a single dispatcher."""
 
+import random
 import sqlite3
 import time
 from collections.abc import Callable
@@ -125,7 +126,10 @@ def dispatch(
         eligible = finished
         if state == "retry" or isinstance(state, RetryAfter):
             asked = state.seconds if isinstance(state, RetryAfter) else 0
-            eligible += max(asked, min(2 ** min(attempts, 16), MAX_WAIT))
+            delay = min(2 ** min(attempts, 16), MAX_WAIT)
+            if delay == MAX_WAIT:
+                delay -= random.randint(0, 5)
+            eligible += max(asked, delay)
             state = "review" if attempts + 1 >= MAX_ATTEMPTS else "pending"
         with db:
             db.execute(

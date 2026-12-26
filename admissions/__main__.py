@@ -125,12 +125,13 @@ def main() -> None:
             headers={"Authorization": f"Bearer {token.token}"},
         ) as client:
             authorized = dispatch(db, partial(deliver, client))
-        print("Delivery:", counts(db))
+        summary = counts(db)
+        print("Delivery:", summary)
         if not authorized:
             raise SystemExit(
                 "Authorization refused. Work stays pending. Check the tenant and role."
             )
-        if counts(db) != {"sent": 1}:
+        if "pending" in summary or "review" in summary:
             raise SystemExit("Inspect pending or review items before retrying.")
 
 

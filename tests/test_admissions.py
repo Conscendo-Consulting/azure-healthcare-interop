@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import httpx
@@ -373,3 +374,104 @@ def test_reviewed_items_can_be_requeued_from_the_command_line(
     assert "{'pending': 3}" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         run("--replay", "missing")
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("same origin", "sent"),
+        ("different origin", "review"),
+        ("different base path", "review"),
+        ("multiple matches", "review"),
+        ("next page", "review"),
+        ("wrong patient identifier", "review"),
+        ("wrong encounter identifier", "review"),
+        ("wrong bundle type", "review"),
+    ],
+)
+def test_readback_requires_one_verified_match_per_search(db, case, expected):
+    with closing(sqlite3.connect(":memory:")) as remote:
+        partner = Partner(remote)
+        event = transaction(parse(SAMPLE))
+        partner(httpx.Request("POST", "https://partner.invalid/", json=event))
+
+        def respond(request):
+            reply = partner(request)
+            if request.method == "POST":
+                return reply
+            body = reply.json()
+            resource = body["entry"][0]["resource"]
+            kind = resource["resourceType"]
+            if case == f"wrong {kind.lower()} identifier":
+                resource["identifier"] = [{"system": "other", "value": "P1"}]
+            if kind == "Encounter":
+                prefix = {
+                    "same origin": "https://partner.invalid/",
+                    "different origin": "https://other.invalid/",
+                    "different base path": "https://partner.invalid/other/",
+                }.get(case, "")
+                subject = resource["subject"]
+                subject["reference"] = prefix + subject["reference"]
+                if case == "multiple matches":
+                    body["total"] = 2
+                if case == "next page":
+                    body["link"] = [
+                        {"relation": "next", "url": "https://partner.invalid/next"}
+                    ]
+                if case == "wrong bundle type":
+                    body["type"] = "collection"
+            return httpx.Response(200, json=body)
+
+        through(db, respond, 2_000_000_000)
+        assert counts(db) == {expected: 1}
+
+
+def test_retry_after_http_date(db, monkeypatch):
+    monkeypatch.setattr("time.time", lambda: 0.25)
+    headers = {"Retry-After": "Thu, 01 Jan 1970 00:02:00 GMT"}
+    start = db.execute("SELECT received_at FROM admissions").fetchone()[0]
+    through(db, lambda _: httpx.Response(503, headers=headers), start)
+    assert state(db) == ("pending", 1, start + 120)
+
+
+def test_cli_accepts_multiple_sent_items(tmp_path, monkeypatch):
+    from admissions import __main__ as cli
+    from admissions.outbox import bind_partner
+
+    path = tmp_path / "queue.sqlite"
+    origin = "https://demo.fhir.azurehealthcareapis.com"
+    with closing(sqlite3.connect(path)) as queue:
+        initialize(queue)
+        bind_partner(queue, origin)
+        accept(queue, Admission("M2", "P1", "V2"))
+    monkeypatch.setattr(
+        "sys.argv", ["admissions", "--queue", str(path), "--fhir", origin]
+    )
+    monkeypatch.setattr(
+        cli.AzureCliCredential,
+        "get_token",
+        lambda *_: SimpleNamespace(token="synthetic"),
+    )
+    client = httpx.Client(
+        base_url=origin, transport=httpx.MockTransport(lambda _: httpx.Response(500))
+    )
+    monkeypatch.setattr(cli.httpx, "Client", lambda **_: client)
+    monkeypatch.setattr(cli, "deliver", lambda *_: "sent")
+    cli.main()
+    with closing(sqlite3.connect(path)) as queue:
+        assert counts(queue) == {"sent": 2}
+
+
+@pytest.mark.parametrize("jitter", [0, 5])
+def test_capped_retries_spread_out_without_shortening_partner_wait(
+    db, monkeypatch, jitter
+):
+    from admissions.outbox import RetryAfter
+
+    monkeypatch.setattr("random.randint", lambda low, high: jitter)
+    start = db.execute("SELECT received_at FROM admissions").fetchone()[0]
+    db.execute("UPDATE admissions SET attempts=10")
+    dispatch(db, lambda _: "retry", now=start)
+    assert state(db)[2] == start + MAX_WAIT - jitter
+    dispatch(db, lambda _: RetryAfter(600), now=start + MAX_WAIT)
+    assert state(db)[2] == start + MAX_WAIT + 600

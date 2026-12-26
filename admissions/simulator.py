@@ -32,6 +32,9 @@ class Partner:
                 "id": _resource_id(identifier),
                 "subject": {"reference": f"Patient/{_resource_id(row[0])}"},
             }
+        if resource:
+            system, value = identifier.split("|", 1)
+            resource["identifier"] = [{"system": system, "value": value}]
         found = [{"resource": {"resourceType": kind, **resource}}] if resource else []
         return httpx.Response(
             200, json={"resourceType": "Bundle", "type": "searchset", "entry": found}

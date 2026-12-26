@@ -9,6 +9,7 @@ The example uses synthetic data. Treat caller input and responses from external 
 | Ambiguous patient link | Require a single result per identifier and a subject at the configured FHIR base | Reconcile paginated results and external references before replay |
 | Lost acknowledgment | Conditional creates with stable keys, then a read-back of any existing Encounter and its patient | Verify the actual patient link before replaying a conflict |
 | Exposure of local records | Synthetic input. Reports omit patient and visit identifiers, and only `--inspect` prints stored messages | Encrypt and restrict the database and its backups, set retention and audit who inspects |
+| Terminal control sequences in a message | Print control characters as escaped text during inspection | Apply the same rule in any other viewer of stored messages |
 | Untracked access | Commit the local account, time, requested message ID and record count before CLI inspection | Restrict direct file access and keep independent audit records in production |
 | Changed message reuses an ID | Compare content apart from MSH-7 and reserve quarantined IDs | Resolve conflicts with the sending facility and assign corrections a fresh ID |
 

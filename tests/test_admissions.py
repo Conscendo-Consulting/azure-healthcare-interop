@@ -688,3 +688,24 @@ def test_same_id_conflict_preserves_exact_retransmissions(db):
         accept(db, parse(changed))
     assert not accept(db, parse(SAMPLE))
     assert counts(db) == {"pending": 1}
+
+
+def test_inspect_shows_control_characters_as_text(tmp_path, monkeypatch, capsys):
+    from admissions.__main__ import main
+
+    path = tmp_path / "queue.sqlite"
+    hostile = "DOE\x1b]0;owned\x07\nReceived M9\u202e^JOSÉ"
+    raw = SAMPLE.replace("PID|1||P1^^^NORTH^MR", f"PID|1||P1^^^NORTH^MR||{hostile}")
+    with closing(sqlite3.connect(path)) as db:
+        initialize(db)
+        accept(db, parse(raw))
+    monkeypatch.setattr(
+        "sys.argv", ["admissions", "--queue", str(path), "--inspect", "M1"]
+    )
+    main()
+    out = capsys.readouterr().out
+    assert all(char == "\n" or char.isprintable() for char in out)
+    assert r"DOE\x1b]0;owned\x07\nReceived M9\u202e^JOSÉ" in out
+    assert "\nPV1|" in out
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT raw FROM events").fetchone() == (raw,)

@@ -72,6 +72,14 @@ def simulate(directory: Path) -> None:
                 raise SystemExit("Reconciliation failed")
 
 
+def _visible(segment: str) -> str:
+    """Show control characters as text so a message cannot drive the terminal."""
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode()
+        for char in segment
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -128,7 +136,7 @@ def main() -> None:
                 parser.error("No stored message with that ID")
             for label, raw in found:
                 print(label)
-                print(raw.replace("\r", "\n"))
+                print(*map(_visible, raw.split("\r")), sep="\n")
         return
     if args.replay or args.replay_all:
         if args.fhir or not args.queue or not args.queue.is_file():

@@ -10,7 +10,16 @@ import httpx
 from azure.identity import AzureCliCredential
 
 from .mapping import parse
-from .outbox import Conflict, accept, bind_partner, counts, dispatch, initialize
+from .outbox import (
+    Conflict,
+    accept,
+    bind_partner,
+    counts,
+    dispatch,
+    initialize,
+    replay,
+    reviewed,
+)
 from .partner import deliver
 from .simulator import Partner
 
@@ -67,7 +76,31 @@ def main() -> None:
     parser.add_argument(
         "--queue", type=Path, help="Dedicated SQLite file required with --fhir"
     )
+    requeue = parser.add_mutually_exclusive_group()
+    requeue.add_argument(
+        "--replay",
+        action="append",
+        metavar="MESSAGE",
+        help="Requeue a reviewed message ID in --queue. Repeat for more",
+    )
+    requeue.add_argument(
+        "--replay-all",
+        action="store_true",
+        help="Requeue every reviewed item in --queue",
+    )
     args = parser.parse_args()
+    if args.replay or args.replay_all:
+        if args.fhir or not args.queue or not args.queue.is_file():
+            parser.error("Replay needs an existing --queue file and no --fhir")
+        with closing(sqlite3.connect(args.queue)) as db:
+            initialize(db)
+            for message in args.replay or reviewed(db):
+                try:
+                    replay(db, message)
+                except ValueError as error:
+                    parser.error(f"{message}: {error}")
+            print("Queue:", counts(db))
+        return
     if not args.fhir and not args.queue:
         with TemporaryDirectory() as folder:
             simulate(Path(folder))
@@ -91,9 +124,14 @@ def main() -> None:
             timeout=15,
             headers={"Authorization": f"Bearer {token.token}"},
         ) as client:
-            dispatch(db, partial(deliver, client))
-        print("Delivery:", counts(db))
-        if counts(db) != {"sent": 1}:
+            authorized = dispatch(db, partial(deliver, client))
+        summary = counts(db)
+        print("Delivery:", summary)
+        if not authorized:
+            raise SystemExit(
+                "Authorization refused. Work stays pending. Check the tenant and role."
+            )
+        if "pending" in summary or "review" in summary:
             raise SystemExit("Inspect pending or review items before retrying.")
 
 

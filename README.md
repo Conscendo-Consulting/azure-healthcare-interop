@@ -20,9 +20,9 @@ flowchart TD
     B -->|Yes| D[SQLite inbox and outbox]
     D --> E[Single dispatcher]
     E --> F[Patient and Encounter transaction]
-    F -->|Both confirmed| G[Sent]
-    F -->|Transient failure| D
-    F -->|Conflict or exhausted retries| H[Manual review]
+    F -->|Confirmed and linked to this patient| G[Sent]
+    F -->|Outage or refused authorization| D
+    F -->|Mismatch or exhausted retries| H[Manual review]
 ```
 
 </details>
@@ -60,7 +60,7 @@ Linked encounters: 1
 
 **02 · Make retry effects explicit.** No network request holds a database write lock. A crash can cause repeat delivery. Conditional creates use stable facility-specific identifiers, including when a new control ID arrives. This assumes exclusive ownership of both identifier namespaces. Reconcile pre-existing records before connecting a populated partner.
 
-**03 · Require affirmative confirmation.** [Delivery](admissions/partner.py) checks the transaction response and both entry statuses. R4B models check the shared R4 subset locally. The partner's R4 profiles and terminology rules still need separate validation. This example excludes corrections, transfers, discharge events and patient matching.
+**03 · Require affirmative confirmation.** [Delivery](admissions/partner.py) checks the transaction response and both entry statuses. When the Encounter already existed, it reads both records back and confirms the patient link. R4B models check the shared R4 subset locally. The partner's R4 profiles and terminology rules still need separate validation. This example excludes corrections, transfers, discharge events and patient matching.
 
 ## Further reading
 

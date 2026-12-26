@@ -6,7 +6,8 @@ The example uses synthetic data. Treat caller input and responses from external 
 | --- | --- | --- |
 | Facility or visit collision | Reject foreign authorities and repeated identifiers | Authenticate the source connection before parsing |
 | Unintended destination | Bind each new queue to one origin and reject unbound backlogs | Verify the partner and Entra tenant before first use |
-| Lost acknowledgment | Conditional Patient and Encounter creates with stable keys | Verify the actual patient link before replaying a conflict |
+| Ambiguous patient link | Require a single result per identifier and a subject at the configured FHIR base | Reconcile paginated results and external references before replay |
+| Lost acknowledgment | Conditional creates with stable keys, then a read-back of any existing Encounter and its patient | Verify the actual patient link before replaying a conflict |
 | Exposure of local records | Synthetic input and aggregate status output | Protect database files, backups and access logs |
 
 ## Verification

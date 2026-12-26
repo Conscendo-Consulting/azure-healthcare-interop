@@ -22,7 +22,7 @@ terraform -chdir=infra apply sandbox.tfplan
 uv run python -m admissions --queue partner.sqlite --fhir "$(terraform -chdir=infra output -raw fhir_origin)"
 ```
 
-Allow time for role propagation. Repeat with a second fresh queue filename to exercise conditional creates. Reusing the first queue skips a completed event. Search the service by the two identifier systems shown in [mapping.py](../admissions/mapping.py). Verify one Patient and one Encounter linked to that Patient. Inspect the service's [transaction capabilities](https://learn.microsoft.com/azure/healthcare-apis/fhir/rest-api-capabilities) before using another implementation.
+Allow time for role propagation. Repeat with a second fresh queue filename to exercise conditional creates. Reusing the first queue skips a completed event. A fresh queue receives an existing Encounter, so the dispatcher reads both records back before marking it sent. Search the service by the two identifier systems shown in [mapping.py](../admissions/mapping.py). Verify one Patient and one Encounter linked to that Patient. Inspect the service's [transaction capabilities](https://learn.microsoft.com/azure/healthcare-apis/fhir/rest-api-capabilities) before using another implementation.
 
 ## Reconciliation
 
@@ -34,8 +34,8 @@ FROM admissions WHERE state != 'sent' GROUP BY state;
 ```
 
 1. Stop the single dispatcher. Inspect aggregate counts and queue age. Never paste messages or identifiers into incident tickets.
-2. For 401 or 403, check the tenant, endpoint audience and role. For 429 or 5xx, wait for the partner's retry interval. The caller schedules each pass. Rerun the same command after at least one second for the first retry and two for the second. Three transient failures move an item to review.
-3. Within an authorized console compare both identifiers and the Encounter subject. If either conflicts, leave the item in review. If records agree or neither exists, call `replay(db, message)` and then `dispatch(db, send)` with the same durable connection. Verify both response entries before resuming. The CLI retains the queue. An unbound older queue with existing work must be reconciled before using a new file.
+2. A 401 or 403 stops the pass and leaves work pending. Check the tenant, endpoint audience and role, then rerun. For 429, 5xx or an unreachable partner, the items stay pending and waits grow to five minutes, or longer when the partner sends `Retry-After` as seconds or an HTTP date (up to one hour). At the five-minute cap, retries vary by up to five seconds. A pass succeeds when no pending or review items remain, regardless of how many were sent. The caller schedules each pass, so run the command again periodically. An item moves to review after 100 transient failures.
+3. Within an authorized console compare both identifiers and the Encounter subject. If either conflicts, leave the item in review. If records agree or neither exists, requeue with `uv run python -m admissions --queue partner.sqlite --replay <message>` and run the delivery command again. After a long outage, `--replay-all` requeues every reviewed item, so first confirm that none needs correction. The CLI retains the queue. An unbound older queue with existing work must be reconciled before using a new file.
 4. For a mapping regression pause intake, preserve the database and revert to the previous mapping. Reconcile previously accepted resources with the partner before any correction.
 
 ## Upgrade and recovery

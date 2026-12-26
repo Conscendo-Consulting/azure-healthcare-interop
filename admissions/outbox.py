@@ -1,13 +1,27 @@
 """A durable inbox and delivery queue for a single dispatcher."""
 
+import random
 import sqlite3
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal
 
 from .mapping import Admission, transaction
 
-Outcome = Literal["sent", "retry", "review"]
+# Waits double from one second to five minutes, so 100 attempts span about 7.7 hours.
+MAX_WAIT = 300
+MAX_ATTEMPTS = 100
+
+
+@dataclass(frozen=True)
+class RetryAfter:
+    """A transient failure for which the partner asked for a minimum wait."""
+
+    seconds: int
+
+
+Outcome = Literal["sent", "retry", "review", "blocked"] | RetryAfter
 
 
 class Conflict(ValueError):
@@ -88,8 +102,11 @@ def dispatch(
     limit: int = 50,
     *,
     now: int | None = None,
-) -> None:
-    """Run one bounded pass per operator tick. Never hold a write lock during I/O."""
+) -> bool:
+    """Run one bounded pass per operator tick. Never hold a write lock during I/O.
+
+    Returns False if the partner refused authorization and the pass stopped.
+    """
     if not 1 <= limit <= 500:
         raise ValueError("Invalid batch size")
     tick = int(time.time()) if now is None else now
@@ -102,16 +119,24 @@ def dispatch(
     ).fetchall()
     for message, patient, visit, attempts in rows:
         state = send(transaction(Admission(message, patient, visit)))
+        # The fault is in the setup, not this admission. Leave all work as it was.
+        if state == "blocked":
+            return False
         finished = int(time.time()) if now is None else now
         eligible = finished
-        if state == "retry":
-            eligible += 2**attempts
-            state = "review" if attempts >= 2 else "pending"
+        if state == "retry" or isinstance(state, RetryAfter):
+            asked = state.seconds if isinstance(state, RetryAfter) else 0
+            delay = min(2 ** min(attempts, 16), MAX_WAIT)
+            if delay == MAX_WAIT:
+                delay -= random.randint(0, 5)
+            eligible += max(asked, delay)
+            state = "review" if attempts + 1 >= MAX_ATTEMPTS else "pending"
         with db:
             db.execute(
                 "UPDATE admissions SET attempts=attempts+1, state=?, eligible_at=?, sent_at=? WHERE message=?",
                 (state, eligible, finished if state == "sent" else None, message),
             )
+    return True
 
 
 def replay(db: sqlite3.Connection, message: str) -> None:
@@ -125,6 +150,13 @@ def replay(db: sqlite3.Connection, message: str) -> None:
         )
         if not result.rowcount:
             raise ValueError("Only reviewed items can be requeued")
+
+
+def reviewed(db: sqlite3.Connection) -> list[str]:
+    rows = db.execute(
+        "SELECT message FROM admissions WHERE state='review' ORDER BY rowid"
+    )
+    return [message for (message,) in rows]
 
 
 def counts(db: sqlite3.Connection) -> dict[str, int]:

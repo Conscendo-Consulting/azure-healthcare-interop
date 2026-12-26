@@ -95,12 +95,12 @@ def main() -> None:
     requeue.add_argument(
         "--report",
         action="store_true",
-        help="Print every admission and conflict in --queue as CSV",
+        help="Print CSV with message IDs, excluding patient and visit IDs",
     )
     requeue.add_argument(
         "--inspect",
         metavar="MESSAGE",
-        help="Print the stored messages for one ID. Output contains identifiers",
+        help="Audit the lookup and print linked messages containing identifiers",
     )
     args = parser.parse_args()
     if args.report or args.inspect:
@@ -118,7 +118,12 @@ def main() -> None:
                 writer.writeheader()
                 writer.writerows(report(db))
                 return
-            found = originals(db, args.inspect)
+            if not re.fullmatch(r"[A-Za-z0-9-]{1,48}", args.inspect):
+                parser.error("Invalid message ID")
+            try:
+                found = originals(db, args.inspect)
+            except (OSError, sqlite3.Error):
+                parser.error("Cannot complete audited inspection")
             if not found:
                 parser.error("No stored message with that ID")
             for label, raw in found:

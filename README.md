@@ -17,7 +17,7 @@ This Python sample accepts a narrow ADT^A01 feed and submits a FHIR R4 transacti
 flowchart TD
     A[HL7 v2.5.1 ADT] --> B{Profile valid?}
     B -->|No| C[Reject before acknowledgment]
-    B -->|Yes| K{Same ID, different content?}
+    B -->|Yes| K{Conflicting message ID or visit?}
     K -->|Yes| L[Save conflict for an analyst]
     K -->|No| D[SQLite inbox and outbox]
     D --> E[Single dispatcher]
@@ -63,6 +63,8 @@ uv run python -m admissions --queue partner.sqlite --report
 ```
 
 The report lists each accepted admission and saved conflict with its state and age. It shows message IDs and omits patient and visit identifiers. Match it to the sending facility's log message by message, because equal totals can hide one missing and one duplicated.
+
+Use the rejected message ID with `--inspect` to compare a conflict with the original admission. The command records the lookup before printing sensitive content. Restrict access to the queue and follow the [inspection procedure](docs/operations.md#inspecting-a-conflict).
 
 ## Architecture decisions
 

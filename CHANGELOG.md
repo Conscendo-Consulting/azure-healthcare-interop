@@ -5,7 +5,8 @@
 - Keep each message as received and save conflicting messages for review. A changed message under a known ID is now a conflict even when patient and visit match.
 - Add `--report` to match admissions to outcomes and `--inspect` to compare stored messages.
 - Record the source message ID in `meta.source` on FHIR resources.
-- Accept a search result that carries a warning entry beside the match.
+- Accept informational and warning outcomes alongside a verified search match. Route errors and unknown severities to review.
+- Reserve rejected message IDs, link visit conflicts to the original admission and audit inspection requests before printing messages.
 - Reject ambiguous searches, identifier mismatches and external patient references during reconciliation.
 - Honor HTTP dates as well as seconds for `Retry-After`, spread capped retries and report successful multi-item delivery correctly.
 - Keep admissions pending through a partner outage, with waits growing to five minutes, `Retry-After` support and review only after 100 failures.

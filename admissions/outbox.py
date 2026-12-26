@@ -1,6 +1,7 @@
 """A durable inbox and delivery queue for a single dispatcher."""
 
 import hashlib
+import os
 import random
 import sqlite3
 import time
@@ -61,6 +62,17 @@ def initialize(db: sqlite3.Connection) -> None:
             raw TEXT NOT NULL,
             digest TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS conflict_links (
+            message TEXT NOT NULL,
+            original TEXT NOT NULL,
+            PRIMARY KEY (message, original)
+        );
+        CREATE TABLE IF NOT EXISTS inspections (
+            inspected_at INTEGER NOT NULL,
+            actor TEXT NOT NULL,
+            message TEXT NOT NULL,
+            records INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS conflicts (
             message TEXT NOT NULL,
             raw TEXT NOT NULL,
@@ -112,14 +124,22 @@ def accept(db: sqlite3.Connection, event: Admission, *, now: int | None = None) 
         unchanged = not (digest and original) or original == (digest,)
         if row == (event.patient, event.visit) and unchanged:
             return False
-        conflict = (
-            row
-            or db.execute(
-                "SELECT 1 FROM admissions WHERE visit=? AND patient<>?",
-                (event.visit, event.patient),
-            ).fetchone()
-        )
+        owner = db.execute(
+            "SELECT message FROM admissions WHERE visit=? AND patient<>? ORDER BY rowid LIMIT 1",
+            (event.visit, event.patient),
+        ).fetchone()
+        # A rejected ID stays reserved even when a correction changes the visit.
+        reserved = db.execute(
+            "SELECT 1 FROM conflict_links WHERE message=? UNION ALL SELECT 1 FROM conflicts WHERE message=? LIMIT 1",
+            (event.message, event.message),
+        ).fetchone()
+        conflict = row or owner or reserved
         if conflict:
+            if owner:
+                db.execute(
+                    "INSERT OR IGNORE INTO conflict_links VALUES (?, ?)",
+                    (event.message, owner[0]),
+                )
             if event.raw:
                 db.execute(
                     "INSERT OR IGNORE INTO conflicts VALUES (?, ?, ?, ?)",
@@ -209,7 +229,7 @@ def counts(db: sqlite3.Connection) -> dict[str, int]:
 
 
 def report(db: sqlite3.Connection, *, now: int | None = None) -> list[dict]:
-    """One row per accepted admission and saved conflict, without identifiers."""
+    """Include message IDs and omit patient IDs, visit IDs and message bodies."""
     tick = int(time.time()) if now is None else now
     rows = db.execute("""
         SELECT message, state, attempts, received_at, sent_at FROM admissions
@@ -233,9 +253,31 @@ def report(db: sqlite3.Connection, *, now: int | None = None) -> list[dict]:
 
 
 def originals(db: sqlite3.Connection, message: str) -> list[tuple[str, str]]:
-    """Stored messages under one ID, for an authorized analyst."""
-    found = []
-    for label, table in (("Received", "events"), ("Conflicting", "conflicts")):
-        query = f"SELECT raw FROM {table} WHERE message=? ORDER BY rowid"
-        found += [(label, raw) for (raw,) in db.execute(query, (message,))]
-    return found
+    """Commit a local audit record before returning any message to the CLI."""
+    actor = f"uid:{os.getuid()}" if hasattr(os, "getuid") else os.getlogin()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        found = db.execute(
+            """
+            SELECT a.message, e.raw FROM admissions a
+            LEFT JOIN events e ON e.message=a.message
+            WHERE a.message=? OR a.message IN (
+                SELECT original FROM conflict_links WHERE message=?
+            ) ORDER BY a.rowid
+        """,
+            (message, message),
+        ).fetchall()
+        records = [
+            (f"Received {key}", raw or "[Original unavailable]") for key, raw in found
+        ]
+        records.extend(
+            ("Conflicting", raw)
+            for (raw,) in db.execute(
+                "SELECT raw FROM conflicts WHERE message=? ORDER BY rowid", (message,)
+            )
+        )
+        db.execute(
+            "INSERT INTO inspections VALUES (unixepoch(), ?, ?, ?)",
+            (actor, message, len(records)),
+        )
+    return records

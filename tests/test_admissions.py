@@ -571,7 +571,18 @@ def test_report_and_inspect_from_the_command_line(tmp_path, monkeypatch, capsys)
         run("--inspect", "missing")
 
 
-def test_search_warning_entry_does_not_hide_the_match(db):
+@pytest.mark.parametrize(
+    "severities,expected",
+    [
+        (["warning"], "sent"),
+        (["information"], "sent"),
+        (["warning", "error"], "review"),
+        (["fatal"], "review"),
+        ([], "review"),
+        (["unknown"], "review"),
+    ],
+)
+def test_search_outcome_must_be_nonblocking(db, severities, expected):
     with closing(sqlite3.connect(":memory:")) as remote:
         partner = Partner(remote)
         event = transaction(parse(SAMPLE))
@@ -584,11 +595,96 @@ def test_search_warning_entry_does_not_hide_the_match(db):
             body = reply.json()
             body["entry"].append(
                 {
-                    "resource": {"resourceType": "OperationOutcome"},
+                    "resource": {
+                        "resourceType": "OperationOutcome",
+                        "issue": [
+                            {"severity": level, "code": "processing"}
+                            for level in severities
+                        ],
+                    },
                     "search": {"mode": "outcome"},
                 }
             )
             return httpx.Response(200, json=body)
 
         through(db, with_warning, 2_000_000_000)
-    assert counts(db) == {"sent": 1}
+    assert counts(db) == {expected: 1}
+
+
+def test_rejected_id_stays_reserved_after_restart(tmp_path):
+    path = tmp_path / "queue.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        initialize(db)
+        accept(db, parse(SAMPLE))
+        with pytest.raises(Conflict):
+            accept(db, parse(SAMPLE.replace("M1", "M2").replace("P1", "P2")))
+    with closing(sqlite3.connect(path)) as db:
+        initialize(db)
+        corrected = SAMPLE.replace("V1\r", "V2\r")
+        with pytest.raises(Conflict):
+            accept(db, parse(corrected.replace("M1", "M2")))
+        assert accept(db, parse(corrected.replace("M1", "M3")))
+        assert not accept(db, parse(SAMPLE))
+        assert counts(db) == {"pending": 2}
+
+
+def test_inspection_links_visit_owner_and_audits_lookups(tmp_path, monkeypatch, capsys):
+    from admissions.__main__ import main
+
+    path = tmp_path / "queue.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        initialize(db)
+        accept(db, parse(SAMPLE))
+        with pytest.raises(Conflict):
+            accept(db, parse(SAMPLE.replace("M1", "M2").replace("P1", "P2")))
+
+    def inspect(message):
+        monkeypatch.setattr(
+            "sys.argv", ["admissions", "--queue", str(path), "--inspect", message]
+        )
+        main()
+
+    inspect("M2")
+    printed = capsys.readouterr().out
+    assert "|M1|" in printed and "|M2|" in printed
+    with pytest.raises(SystemExit):
+        inspect("missing")
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute(
+            "SELECT message, records, actor, inspected_at FROM inspections ORDER BY rowid"
+        ).fetchall()
+        assert [(m, n) for m, n, _, _ in rows] == [("M2", 2), ("missing", 0)]
+        assert all(actor and stamp > 0 for _, _, actor, stamp in rows)
+        db.execute(
+            "CREATE TRIGGER refuse BEFORE INSERT ON inspections BEGIN SELECT RAISE(ABORT,'audit unavailable'); END"
+        )
+    with pytest.raises(SystemExit):
+        inspect("M2")
+    assert capsys.readouterr().out == ""
+
+
+def test_quarantine_without_raw_content_still_reserves_id(db):
+    with pytest.raises(Conflict):
+        accept(db, Admission("M2", "P2", "V1"))
+    with pytest.raises(Conflict):
+        accept(db, Admission("M2", "P2", "V2"))
+
+
+def test_inspect_marks_unavailable_legacy_original(db):
+    from admissions.outbox import originals
+
+    with db:
+        db.execute("DELETE FROM events")
+    with pytest.raises(Conflict):
+        accept(db, parse(SAMPLE.replace("M1", "M2").replace("P1", "P2")))
+    first, second = originals(db, "M2")
+    assert first == ("Received M1", "[Original unavailable]")
+    assert second[0] == "Conflicting" and "|M2|" in second[1]
+
+
+def test_same_id_conflict_preserves_exact_retransmissions(db):
+    changed = SAMPLE.replace("P1", "P2")
+    with pytest.raises(Conflict):
+        accept(db, parse(changed))
+    assert not accept(db, parse(SAMPLE))
+    assert counts(db) == {"pending": 1}

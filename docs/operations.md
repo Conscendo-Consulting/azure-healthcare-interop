@@ -4,7 +4,7 @@ Use synthetic data only. The local walkthrough creates no cloud resources. The o
 
 ## Prepare Azure
 
-Use Terraform 1.12.2 and Azure CLI. Sign in with `az login`, select a dedicated subscription with `az account set --subscription <id>` and check the tenant. The deployer needs resource creation rights and permission to assign roles at the target scope. Run from the repository root in Bash.
+Use Terraform 1.12.2 and Azure CLI. Sign in with `az login`, select a dedicated subscription with `az account set --subscription <id>` and check the tenant. The deployer needs resource creation rights and permission to assign roles at the target scope. Terraform registers `Microsoft.HealthcareApis` on the subscription, which needs the `*/register/action` permission that Contributor includes. Without it, have a subscription owner register it first. Run from the repository root in Bash.
 
 ```bash
 export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 - Register the Azure resource provider the deployment needs, which AzureRM 5 no longer does by default.
 

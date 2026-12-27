@@ -22,7 +22,7 @@ terraform -chdir=infra apply sandbox.tfplan
 uv run python -m admissions --queue partner.sqlite --fhir "$(terraform -chdir=infra output -raw fhir_origin)"
 ```
 
-Allow time for role propagation. Repeat with a second fresh queue filename to exercise conditional creates. Reusing the first queue skips a completed event. A fresh queue receives an existing Encounter, so the dispatcher reads both records back before marking it sent. Search the service by the two identifier systems shown in [mapping.py](../admissions/mapping.py). Verify one Patient and one Encounter linked to that Patient. Inspect the service's [transaction capabilities](https://learn.microsoft.com/azure/healthcare-apis/fhir/rest-api-capabilities) before using another implementation.
+The command sends one synthetic admission, then a preliminary, final and corrected result. Result delivery relies on the service accepting a conditional update inside a transaction. CI checks this only against the simulator, so confirm it in your sandbox. Allow time for role propagation. Repeat with a second fresh queue filename to exercise conditional creates. Reusing the first queue skips a completed event. A fresh queue receives an existing Encounter, so the dispatcher reads both records back before marking it sent. Search the service by the two identifier systems shown in [mapping.py](../admissions/mapping.py). Verify one Patient and one Encounter linked to that Patient. Inspect the service's [transaction capabilities](https://learn.microsoft.com/azure/healthcare-apis/fhir/rest-api-capabilities) before using another implementation.
 
 ## Reconciliation
 
@@ -33,6 +33,9 @@ Use the same queue file throughout recovery. Run report, inspection and replay c
 | `pending` | Check connectivity and authorization. Run another dispatch pass when due. |
 | `review` | Verify the remote outcome and patient link before requeueing. Replay alone sends nothing. |
 | `conflict` | Compare the saved messages with the source. Replay cannot change a reserved message ID. |
+| `waiting` | A result has no confirmed admission for the same patient and visit. Check the admission feed. |
+| `held` | A result's order or identity is unclear. The `reason` column says why. Correct it with the lab and resend under a new message ID. Replay cannot release it. |
+| `superseded` | A newer version was already accepted. Nothing to send. |
 | `sent` | Match the message ID to the source log. No further dispatch is due. |
 
 A successful dispatch can still leave intake conflicts in the report. Check those separately.
@@ -44,7 +47,7 @@ SELECT state, COUNT(*), unixepoch() - MIN(NULLIF(received_at, 0)) AS oldest_seco
 FROM admissions WHERE state != 'sent' GROUP BY state;
 ```
 
-1. Stop the single dispatcher. Run `uv run python -m admissions --queue partner.sqlite --report` and check states, conflicts and the oldest age. Never paste messages or identifiers into incident tickets.
+1. Stop the single dispatcher. Run `uv run python -m admissions --queue partner.sqlite --report` and check states, conflicts and the oldest unfinished item, printed after the CSV on standard error. Never paste messages or identifiers into incident tickets.
 2. A 401 or 403 stops the pass and leaves work pending. Check the tenant, endpoint audience and role, then rerun. For 429, 5xx or an unreachable partner, the items stay pending and waits grow to five minutes, or longer when the partner sends `Retry-After` as seconds or an HTTP date (up to one hour). At the five-minute cap, retries vary by up to five seconds. A pass succeeds when no pending or review items remain, regardless of how many were sent. The caller schedules each pass, so run the command again periodically. An item moves to review after 100 transient failures.
 3. Within an authorized console compare both identifiers and the Encounter subject. If either conflicts, leave the item in review. If records agree or neither exists, requeue with `uv run python -m admissions --queue partner.sqlite --replay <message>` and run the delivery command again. After a long outage, `--replay-all` requeues every reviewed item, so first confirm that none needs correction. The CLI retains the queue. An unbound older queue with existing work must be reconciled before using a new file.
 4. Follow the inspection procedure below for conflicts. Replaying a reviewed delivery does not resolve an intake conflict.
@@ -63,6 +66,8 @@ For each valid inspection request, the CLI commits the OS account identifier, ti
 ## Upgrade and recovery
 
 Before opening a pre-0.3.0 queue with 0.3.0 or later, stop the dispatcher and back up the SQLite database. Even `--report` initializes the schema. Protect the backup and record the partner origin. If rollback is necessary, preserve the upgraded queue and reconcile any later intake and remote writes before resuming with the prior version and backup.
+
+The release after 0.4.0 adds a `results` table and appends `feed` and `reason` to the report columns. Earlier releases ignore the table, so rolling back leaves results unsent until you upgrade again.
 
 Upgrading adds tables for received messages, conflicts, links and inspection history. Links are recorded for visit collisions detected after upgrade. Admissions accepted earlier have no stored message, so their retries are compared by ID, patient and visit only.
 

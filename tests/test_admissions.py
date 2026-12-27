@@ -462,6 +462,7 @@ def test_cli_accepts_multiple_sent_items(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(cli.httpx, "Client", lambda **_: client)
     monkeypatch.setattr(cli, "deliver", lambda *_: "sent")
+    monkeypatch.setattr(cli, "deliver_result", lambda *_: "sent")
     cli.main()
     with closing(sqlite3.connect(path)) as queue:
         assert counts(queue) == {"sent": 2}

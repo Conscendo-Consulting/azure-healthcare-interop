@@ -1,5 +1,6 @@
 """FHIR delivery without logging clinical content."""
 
+import json
 import math
 import re
 import time
@@ -9,19 +10,24 @@ from urllib.parse import parse_qs
 
 import httpx
 
+from .mapping import Admission, Result, observation, transaction
 from .outbox import Outcome, RetryAfter
 
 HEADERS = {"Accept": "application/fhir+json"}
 MAX_RETRY_AFTER = 3600
 
 
+def _post(client: httpx.Client, content: str) -> httpx.Response:
+    return client.post(
+        "/",
+        content=content,
+        headers={**HEADERS, "Content-Type": "application/fhir+json"},
+    )
+
+
 def deliver(client: httpx.Client, bundle: dict) -> Outcome:
     try:
-        response = client.post(
-            "/",
-            json=bundle,
-            headers={**HEADERS, "Content-Type": "application/fhir+json"},
-        )
+        response = _post(client, json.dumps(bundle))
     except httpx.DecodingError:
         # The partner may have committed before returning an unreadable response.
         return "review"
@@ -98,7 +104,44 @@ def _search_match(result: dict) -> dict:
     return match
 
 
+def deliver_result(client: httpx.Client, result: Result) -> Outcome:
+    """Confirm the admission's records, then write this version of the result."""
+    admission = transaction(Admission(result.message, result.patient, result.visit))
+    linked = _find_linked(client, admission)
+    if not isinstance(linked, tuple):
+        return linked
+    bundle = observation(result, linked[0]["id"], linked[1]["id"])
+    quantity = bundle["entry"][0]["resource"]["valueQuantity"]
+    # Send the lab's digits as a JSON number. A float would drop trailing zeros.
+    number, quantity["value"] = quantity["value"], "__value__"
+    try:
+        response = _post(client, json.dumps(bundle).replace('"__value__"', number))
+    except httpx.DecodingError:
+        return "review"
+    except httpx.TransportError:
+        return "retry"
+    if failure := _failure(response):
+        return failure
+    try:
+        body = response.json()
+        (entry,) = body["entry"]
+        if (
+            body["resourceType"] == "Bundle"
+            and body["type"] == "transaction-response"
+            and entry["response"]["status"].split()[0] in {"200", "201"}
+        ):
+            return "sent"
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+        pass
+    return "review"
+
+
 def _confirm_link(client: httpx.Client, bundle: dict) -> Outcome:
+    linked = _find_linked(client, bundle)
+    return "sent" if isinstance(linked, tuple) else linked
+
+
+def _find_linked(client: httpx.Client, bundle: dict) -> tuple[dict, dict] | Outcome:
     """Read both records back and check the encounter belongs to this patient."""
     found = []
     for entry in bundle["entry"]:
@@ -143,6 +186,8 @@ def _confirm_link(client: httpx.Client, bundle: dict) -> Outcome:
         reference = encounter["subject"]["reference"]
         relative = f"Patient/{patient['id']}"
         absolute = str(client.base_url.join(relative))
-        return "sent" if reference in (relative, absolute) else "review"
+        if reference in (relative, absolute):
+            return patient, encounter
+        return "review"
     except (TypeError, KeyError):
         return "review"

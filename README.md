@@ -12,16 +12,13 @@ This Python sample accepts a narrow ADT^A01 feed and submits a FHIR R4 transacti
 
 | | |
 |---|---|
-| **Decision** | Save the message as received before acknowledging it, and repeat delivery with stable identifiers until the partner confirms one linked encounter. |
+| **Decision** | Save the message as received before acknowledging it, and retry with stable identifiers until the partner confirms one linked encounter or the message needs manual review. |
 | **Tradeoff** | The queue holds whole messages, so it needs the protection and retention rules of a clinical record. |
 | **How to check it** | Run the demo below. It loses a response, restarts and shows one linked encounter. |
 | **Left out** | Corrected results, transfers, discharges, patient matching and ACK transport. |
 | **Status** | An illustrative example with synthetic data, not client work. CI tests run offline and against mocks and do not deploy to Azure. |
 
-**From conscendo**
-- [From HL7 v2 events to a FHIR platform](https://conscendoconsulting.com/insights/hl7-fhir/) is the wider design. It adds lab results, corrections, identity matching and a partner API. This sample builds only the admission path, including holding conflicts for review.
-- [Healthcare Interoperability](https://conscendoconsulting.com/services/healthcare-interop/) and our [healthcare work](https://conscendoconsulting.com/industries/healthcare/) describe how we approach partner interfaces.
-- [Modernizing a national healthcare network](https://conscendoconsulting.com/insights/healthcare-interoperability/) is project experience on a related problem. This repository is not code from that project.
+[From HL7 v2 events to a FHIR platform](https://conscendoconsulting.com/insights/hl7-fhir/) is the wider design. It adds lab results, corrections, identity matching and a partner API. This sample builds only the admission path, including holding conflicts for review.
 
 ![Schedule admission retries by eligibility time](docs/architecture.svg)
 
@@ -100,6 +97,11 @@ A delivery in `review` can be [requeued after reconciliation](docs/operations.md
 **02 · Make retry effects explicit.** No network request holds a database write lock. A crash can cause repeat delivery. Conditional creates use stable facility-specific identifiers, including when a new control ID arrives. This assumes exclusive ownership of both identifier namespaces. Reconcile pre-existing records before connecting a populated partner.
 
 **03 · Require affirmative confirmation.** [Delivery](admissions/partner.py) checks the transaction response and both entry statuses. When the Encounter already existed, it reads both records back and confirms the patient link. R4B models check the shared R4 subset locally. The partner's R4 profiles and terminology rules still need separate validation. This example excludes corrections, transfers, discharge events and patient matching.
+
+## From conscendo
+
+- [Healthcare Interoperability](https://conscendoconsulting.com/services/healthcare-interop/) and our [healthcare work](https://conscendoconsulting.com/industries/healthcare/) describe how we approach partner interfaces.
+- [Modernizing a national healthcare network](https://conscendoconsulting.com/insights/healthcare-interoperability/) is project experience on a related problem. This repository is not code from that project.
 
 ## Further reading
 

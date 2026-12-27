@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 · 2026-12-27
+
+**Upgrading from 0.3.0.** The queue schema and retry behavior are unchanged. If upgrading from an earlier version, stop dispatch and back up the queue before opening it, including for reports. Follow [upgrade and recovery](docs/operations.md#upgrade-and-recovery).
 
 - Register the Azure resource provider the deployment needs, which AzureRM 5 no longer does by default.
+- Clarify when admission delivery retries stop for manual review and distinguish the admission sample from the wider HL7 v2 to FHIR design.
+- Refresh the architecture diagram and link the walkthrough to related design guidance.
+- Enable automatic squash merges for eligible Dependabot patch and minor updates after required checks pass.
 
 ## 0.3.0
 

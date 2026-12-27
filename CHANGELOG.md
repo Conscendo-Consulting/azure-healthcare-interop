@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+**Back up the queue first.** Opening an existing database updates the schema. Newly received messages and conflicts can contain sensitive data. [Upgrade and recovery](docs/operations.md#upgrade-and-recovery)
 
 - Keep each message as received and save conflicting messages for review. A changed message under a known ID is now a conflict even when patient and visit match.
 - Add `--report` to match admissions to outcomes and `--inspect` to compare stored messages.

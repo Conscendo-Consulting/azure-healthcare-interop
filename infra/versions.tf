@@ -9,4 +9,6 @@ terraform {
 }
 provider "azurerm" {
   features {}
+  # AzureRM 5 registers none by default. A new subscription needs these.
+  resource_providers_to_register = ["Microsoft.HealthcareApis"]
 }

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Register the Azure resource provider the deployment needs, which AzureRM 5 no longer does by default.
+
 ## 0.3.0
 
 **Back up the queue first.** Opening an existing database updates the schema. Newly received messages and conflicts can contain sensitive data. [Upgrade and recovery](docs/operations.md#upgrade-and-recovery)

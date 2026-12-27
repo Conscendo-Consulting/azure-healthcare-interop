@@ -15,6 +15,8 @@ This Python sample accepts a narrow ADT^A01 feed and submits a FHIR R4 transacti
 
 ```mermaid
 flowchart TD
+    accTitle: Admission delivery and recovery
+    accDescr: Validate and deduplicate messages, then reconcile conditional FHIR writes before recording delivery.
     A[HL7 v2.5.1 ADT] --> B{Profile valid?}
     B -->|No| C[Reject before acknowledgment]
     B -->|Yes| K{Conflicting message ID or visit?}
@@ -25,6 +27,11 @@ flowchart TD
     F -->|Confirmed and linked to this patient| G[Sent]
     F -->|Outage or refused authorization| D
     F -->|Mismatch or exhausted retries| H[Manual review]
+    classDef default fill:#f2f5f8,stroke:#65798e,color:#10243d
+    classDef focus fill:#10243d,stroke:#ff7900,stroke-width:2px,color:#ffffff
+    classDef result fill:#ffffff,stroke:#b44b00,stroke-width:2px,color:#10243d
+    class B,K focus
+    class G result
 ```
 
 </details>

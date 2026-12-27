@@ -48,7 +48,7 @@ flowchart TD
 
 </details>
 
-**Upgrading to 0.3.0?** Back up the queue before opening it, even for a report. New records include full HL7 messages. [Upgrade and recovery](docs/operations.md#upgrade-and-recovery)
+**Upgrading from a version before 0.3.0?** Back up the queue before opening it, even for a report. New records include full HL7 messages. [Upgrade and recovery](docs/operations.md#upgrade-and-recovery)
 
 ## Run locally
 

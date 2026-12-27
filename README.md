@@ -8,6 +8,21 @@ A hospital records an inpatient admission while its partner is offline. The same
 
 This Python sample accepts a narrow ADT^A01 feed and submits a FHIR R4 transaction. SQLite keeps the receipt and dispatch state together. The partner can be simulated locally or provisioned with Azure Health Data Services. All identifiers are synthetic.
 
+## At a glance
+
+| | |
+|---|---|
+| **Decision** | Save the message as received before acknowledging it, and repeat delivery with stable identifiers until the partner confirms one linked encounter. |
+| **Tradeoff** | The queue holds whole messages, so it needs the protection and retention rules of a clinical record. |
+| **How to check it** | Run the demo below. It loses a response, restarts and shows one linked encounter. |
+| **Left out** | Corrected results, transfers, discharges, patient matching and ACK transport. |
+| **Status** | An illustrative example with synthetic data, not client work. CI tests run offline and against mocks and do not deploy to Azure. |
+
+**From conscendo**
+- [From HL7 v2 events to a FHIR platform](https://conscendoconsulting.com/insights/hl7-fhir/) is the wider design. It adds lab results, corrections, identity matching and a partner API. This sample builds only the admission path, including holding conflicts for review.
+- [Healthcare Interoperability](https://conscendoconsulting.com/services/healthcare-interop/) and our [healthcare work](https://conscendoconsulting.com/industries/healthcare/) describe how we approach partner interfaces.
+- [Modernizing a national healthcare network](https://conscendoconsulting.com/insights/healthcare-interoperability/) is project experience on a related problem. This repository is not code from that project.
+
 ![Schedule admission retries by eligibility time](docs/architecture.svg)
 
 <details>

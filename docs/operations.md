@@ -26,6 +26,17 @@ Allow time for role propagation. Repeat with a second fresh queue filename to ex
 
 ## Reconciliation
 
+Use the same queue file throughout recovery. Run report, inspection and replay commands separately from delivery, without `--fhir`.
+
+| Report state | Next action |
+| --- | --- |
+| `pending` | Check connectivity and authorization. Run another dispatch pass when due. |
+| `review` | Verify the remote outcome and patient link before requeueing. Replay alone sends nothing. |
+| `conflict` | Compare the saved messages with the source. Replay cannot change a reserved message ID. |
+| `sent` | Match the message ID to the source log. No further dispatch is due. |
+
+A successful dispatch can still leave intake conflicts in the report. Check those separately.
+
 Keep one dispatcher per queue. Stop it before inspecting the file. Back up older databases before first use. Schema upgrades set unknown historical timestamps to zero. To inspect backlog age in seconds, run this query in SQLite.
 
 ```sql
@@ -50,6 +61,8 @@ The CSV includes facility and message IDs. It omits patient IDs, visit IDs and m
 For each valid inspection request, the CLI commits the OS account identifier, time, requested message ID and record count to `inspections` before displaying messages. A missing ID records zero results. An audit write failure stops the inspection. The audit contains no message bodies. Database writers can alter this history. Before using real data, require application-level access control and an independently protected audit destination. Set retention periods for messages, reports, audit records and backups.
 
 ## Upgrade and recovery
+
+Before the first 0.3.0 command, stop the dispatcher and back up the SQLite database. Even `--report` initializes the schema. Protect the backup and record the partner origin. If rollback is necessary, preserve the upgraded queue and reconcile any later intake and remote writes before resuming with the prior version and backup.
 
 Upgrading adds tables for received messages, conflicts, links and inspection history. Links are recorded for visit collisions detected after upgrade. Admissions accepted earlier have no stored message, so their retries are compared by ID, patient and visit only.
 

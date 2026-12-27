@@ -29,6 +29,8 @@ flowchart TD
 
 </details>
 
+**Upgrading to 0.3.0?** Back up the queue before opening it, even for a report. New records include full HL7 messages. [Upgrade and recovery](docs/operations.md#upgrade-and-recovery)
+
 ## Run locally
 
 Use Python 3.12 and [uv](https://docs.astral.sh/uv/).
@@ -52,11 +54,14 @@ Linked encounters: 1
 | --- | --- |
 | MSH-3 / MSH-4 | One trusted feed, ADT / NORTH |
 | MSH-9 / MSH-10 | A01 trigger and feed-local deduplication key |
+| MSH-11 | Exact value `P` required, including for synthetic messages |
 | PID-3 | One NORTH medical record number maps to Patient.identifier |
 | PV1-2 / PV1-19 | Inpatient class and a single visit number, unqualified or assigned by NORTH, map to Encounter |
 | Encounter.subject | Bundle-local UUID referencing the Patient |
 
 ## Reconcile after an outage
+
+The local demo deletes its queue on exit. Use the existing database from the [Azure walkthrough](docs/operations.md#prepare-azure) for this command. A report reads local state without contacting the FHIR service.
 
 ```bash
 uv run python -m admissions --queue partner.sqlite --report
@@ -64,7 +69,7 @@ uv run python -m admissions --queue partner.sqlite --report
 
 The report lists each accepted admission and saved conflict with its state and age. It shows message IDs and omits patient and visit identifiers. Match it to the sending facility's log message by message, because equal totals can hide one missing and one duplicated.
 
-Use the rejected message ID with `--inspect` to compare a conflict with the original admission. The command records the lookup before printing sensitive content. Restrict access to the queue and follow the [inspection procedure](docs/operations.md#inspecting-a-conflict).
+A delivery in `review` can be [requeued after reconciliation](docs/operations.md#reconciliation). A `conflict` requires a source correction. Use the rejected message ID with `--inspect` to compare a conflict with the original admission. The command records the lookup before printing sensitive content. Restrict access to the queue and follow the [inspection procedure](docs/operations.md#inspecting-a-conflict).
 
 ## Architecture decisions
 
@@ -76,6 +81,6 @@ Use the rejected message ID with `--inspect` to compare a conflict with the orig
 
 ## Further reading
 
-[Decision record](docs/decision-001.md) · [Threat model](docs/threat-model.md) · [Release notes](CHANGELOG.md) · [MIT and asset terms](NOTICE.md)
+[Decision record](docs/decision-001.md) · [Threat model](docs/threat-model.md) · [GitHub releases](https://github.com/Conscendo-Consulting/azure-healthcare-interop/releases) · [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md) · [MIT and asset terms](NOTICE.md)
 
 [Deploy, operate and tear down](docs/operations.md) · [Engineering guide](AGENTS.md) · [conscendo](https://conscendoconsulting.com/)

@@ -62,7 +62,7 @@ For each valid inspection request, the CLI commits the OS account identifier, ti
 
 ## Upgrade and recovery
 
-Before the first 0.3.0 command, stop the dispatcher and back up the SQLite database. Even `--report` initializes the schema. Protect the backup and record the partner origin. If rollback is necessary, preserve the upgraded queue and reconcile any later intake and remote writes before resuming with the prior version and backup.
+Before opening a pre-0.3.0 queue with 0.3.0 or later, stop the dispatcher and back up the SQLite database. Even `--report` initializes the schema. Protect the backup and record the partner origin. If rollback is necessary, preserve the upgraded queue and reconcile any later intake and remote writes before resuming with the prior version and backup.
 
 Upgrading adds tables for received messages, conflicts, links and inspection history. Links are recorded for visit collisions detected after upgrade. Admissions accepted earlier have no stored message, so their retries are compared by ID, patient and visit only.
 

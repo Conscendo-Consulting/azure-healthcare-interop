@@ -202,7 +202,7 @@ def parse_result(raw: str) -> Result:
 
 
 def observation(result: Result, patient: str, encounter: str) -> dict:
-    """Conditionally update one Observation, linked to records already confirmed.
+    """Prepare a conditional create for one Observation, linked to records already confirmed.
 
     The value stays a string here so delivery can send the digits the lab sent.
     """
@@ -237,8 +237,9 @@ def observation(result: Result, patient: str, encounter: str) -> dict:
                     },
                 },
                 "request": {
-                    "method": "PUT",
-                    "url": f"Observation?{urlencode({'identifier': identity})}",
+                    "method": "POST",
+                    "url": "Observation",
+                    "ifNoneExist": urlencode({"identifier": identity}),
                 },
             }
         ],

@@ -4,7 +4,7 @@ import json
 import math
 import re
 import time
-from datetime import UTC
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs
 
@@ -104,6 +104,76 @@ def _search_match(result: dict) -> dict:
     return match
 
 
+def _guard_result(client: httpx.Client, entry: dict) -> Outcome | None:
+    """Prepare a create-only or version-checked write. Fail closed on ambiguity."""
+    resource = entry["resource"]
+    query = entry["request"]["ifNoneExist"]
+    try:
+        response = client.get(f"/Observation?{query}", headers=HEADERS)
+    except httpx.DecodingError:
+        return "review"
+    except httpx.TransportError:
+        return "retry"
+    if failure := _failure(response):
+        return failure
+    try:
+        bundle = response.json(parse_float=str)
+        if (
+            bundle["resourceType"] != "Bundle"
+            or bundle["type"] != "searchset"
+            or any(link["relation"] == "next" for link in bundle.get("link", []))
+        ):
+            return "review"
+        if bundle.get("entry", []) == [] and bundle.get("total", 0) == 0:
+            entry["request"] = {
+                "method": "POST",
+                "url": "Observation",
+                "ifNoneExist": query,
+            }
+            return None
+        match = _search_match(bundle)
+        old = match["resource"]
+        if (
+            bundle.get("total", 1) != 1
+            or match.get("search", {}).get("mode", "match") != "match"
+            or any(
+                old[k] != resource[k]
+                for k in ("resourceType", "identifier", "subject", "encounter", "code")
+            )
+        ):
+            return "review"
+        stamp = datetime.fromisoformat(old["issued"])
+        incoming = datetime.fromisoformat(resource["issued"])
+        if stamp == incoming:
+            value = dict(old["valueQuantity"])
+            value["value"] = str(value["value"])
+            if (
+                old["status"] == resource["status"]
+                and value == resource["valueQuantity"]
+                and old["meta"]["source"] == resource["meta"]["source"]
+            ):
+                return "sent"
+            return "review"
+        allowed = {
+            "preliminary": {"preliminary", "final", "corrected"},
+            "final": {"corrected"},
+            "corrected": {"corrected"},
+        }
+        if stamp > incoming or resource["status"] not in allowed[old["status"]]:
+            return "review"
+        key, version = old["id"], old["meta"]["versionId"]
+        if not all(re.fullmatch(r"[A-Za-z0-9.-]{1,64}", s) for s in (key, version)):
+            return "review"
+        entry["request"] = {
+            "method": "PUT",
+            "url": f"Observation/{key}",
+            "ifMatch": f'W/"{version}"',
+        }
+        return None
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+        return "review"
+
+
 def deliver_result(client: httpx.Client, result: Result) -> Outcome:
     """Confirm the admission's records, then write this version of the result."""
     admission = transaction(Admission(result.message, result.patient, result.visit))
@@ -111,7 +181,11 @@ def deliver_result(client: httpx.Client, result: Result) -> Outcome:
     if not isinstance(linked, tuple):
         return linked
     bundle = observation(result, linked[0]["id"], linked[1]["id"])
-    quantity = bundle["entry"][0]["resource"]["valueQuantity"]
+    target = bundle["entry"][0]
+    if outcome := _guard_result(client, target):
+        return outcome
+    expected = "201" if target["request"]["method"] == "POST" else "200"
+    quantity = target["resource"]["valueQuantity"]
     # Send the lab's digits as a JSON number. A float would drop trailing zeros.
     number, quantity["value"] = quantity["value"], "__value__"
     try:
@@ -128,7 +202,7 @@ def deliver_result(client: httpx.Client, result: Result) -> Outcome:
         if (
             body["resourceType"] == "Bundle"
             and body["type"] == "transaction-response"
-            and entry["response"]["status"].split()[0] in {"200", "201"}
+            and entry["response"]["status"].split()[0] == expected
         ):
             return "sent"
     except (ValueError, TypeError, KeyError, AttributeError, IndexError):

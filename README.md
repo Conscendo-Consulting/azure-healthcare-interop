@@ -20,7 +20,7 @@ This Python sample accepts a narrow ADT^A01 admission feed and an ORU^R01 lab re
 
 [From HL7 v2 events to a FHIR platform](https://conscendoconsulting.com/insights/hl7-fhir/) is the wider design. It adds an identity service and a partner API. This sample builds the admission path and one numeric result, holding anything whose order or identity is unclear.
 
-![Schedule admission retries by eligibility time](docs/architecture.svg)
+![Confirm admissions before delivering ordered lab results](docs/architecture.svg)
 
 <details>
 <summary>Follow the workflow step by step</summary>
@@ -44,7 +44,7 @@ flowchart TD
     N -->|Older version| O[Kept, never sent]
     N -->|Yes| P[Wait for the confirmed admission]
     G --> P
-    P -->|Versions in report order| Q[Conditional Observation update]
+    P -->|Versions in report order| Q[Version-checked Observation write]
     classDef default fill:#f2f5f8,stroke:#65798e,color:#10243d
     classDef focus fill:#10243d,stroke:#ff7900,stroke-width:2px,color:#ffffff
     classDef result fill:#ffffff,stroke:#b44b00,stroke-width:2px,color:#10243d
@@ -102,7 +102,7 @@ uv run python -m admissions --queue partner.sqlite --report
 
 The report lists each accepted admission, result and saved conflict with its state and age, and names the oldest unfinished item. It shows message IDs and omits patient and visit identifiers. Match it to the sending facility's log message by message, because equal totals can hide one missing and one duplicated.
 
-A result shows `waiting` until its admission is confirmed, `held` when an analyst must decide and `superseded` when a newer version already exists. A delivery in `review` can be [requeued after reconciliation](docs/operations.md#reconciliation). A `conflict` requires a source correction. Use the rejected message ID with `--inspect` to compare a conflict with the original admission. The command records the lookup before printing sensitive content. Restrict access to the queue and follow the [inspection procedure](docs/operations.md#inspecting-a-conflict).
+A result shows `waiting` until its admission is confirmed, `held` when an analyst must decide and `superseded` when a newer version already exists. A delivery in `review` can be [requeued after reconciliation](docs/operations.md#reconciliation). A `conflict` requires a source correction. Use a feed-qualified ID such as `--inspect ADT:M2` or `--inspect LAB:R1` to compare a conflict with the original admission. The command records the lookup before printing sensitive content. Restrict access to the queue and follow the [inspection procedure](docs/operations.md#inspecting-a-conflict).
 
 ## Architecture decisions
 
@@ -112,7 +112,7 @@ A result shows `waiting` until its admission is confirmed, `held` when an analys
 
 **03 · Require affirmative confirmation.** [Delivery](admissions/partner.py) checks the transaction response and both entry statuses. When the Encounter already existed, it reads both records back and confirms the patient link. R4B models check the shared R4 subset locally. The partner's R4 profiles and terminology rules still need separate validation. This example excludes transfers, discharge events and patient matching.
 
-**04 · Order results by what the lab says.** [Results](admissions/results.py) compares OBR-22 and OBX-11, never arrival time. A late preliminary is kept and not sent. A change after a final result must be marked corrected. Two versions with one report time, or a visit that belongs to another patient, are held. Versions are delivered one at a time in order, so the FHIR service's history keeps each of them.
+**04 · Order results by what the lab says.** [Results](admissions/results.py) compares OBR-22 and OBX-11, never arrival time. A late preliminary is kept and not sent. A change after a final result must be marked corrected. Two versions with one report time, or a visit that belongs to another patient, are held. The dispatcher checks the partner’s current Observation before each write. A newer remote version stops delivery for review.
 
 ## From conscendo
 

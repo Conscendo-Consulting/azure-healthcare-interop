@@ -95,7 +95,7 @@ def test_versions_leave_in_report_order_behind_a_blocked_one(db):
     # Nothing overtakes the version that needs an analyst.
     assert result_counts(db) == {"review": 1, "pending": 2}
     assert sent(db) == []
-    replay(db, "R1")
+    replay(db, "LAB:R1")
     assert [status for status, _ in sent(db)] == ["P", "F", "C"]
 
 
@@ -118,7 +118,7 @@ def test_unclear_order_is_held(db, first, second, reason):
     assert result_counts(db)["held"] == 1
     assert sent(db) == [(first[1], first[2])]
     with pytest.raises(ValueError):
-        replay(db, second[0])
+        replay(db, "LAB:" + second[0])
 
 
 def test_result_for_another_patients_visit_is_held(db):
@@ -127,7 +127,7 @@ def test_result_for_another_patients_visit_is_held(db):
     with pytest.raises(Conflict, match="another patient"):
         accept_result(db, parse_result(wrong))
     assert sent(db) == []
-    assert ("Result held", wrong) in originals(db, "W1")
+    assert ("Result held", wrong) in originals(db, "LAB:W1")
 
 
 def test_backlog_shows_the_oldest_unfinished_item(db):
@@ -192,8 +192,8 @@ def test_observation_is_valid_fhir_and_updates_by_identifier():
 
     entry = observation(parse_result(CORRECTED), "p", "e")["entry"][0]
     Observation.model_validate(entry["resource"])
-    assert entry["request"]["method"] == "PUT"
-    assert entry["request"]["url"].startswith("Observation?identifier=")
+    assert entry["request"]["method"] == "POST"
+    assert entry["request"]["ifNoneExist"].startswith("identifier=")
 
 
 def test_partner_keeps_each_version_and_the_labs_digits(tmp_path):
@@ -236,3 +236,67 @@ def test_result_write_failures(status, outcome):
     ) as client:
         assert deliver_result(client, parse_result(CORRECTED)) == outcome
     remote.close()
+
+
+def test_recovery_is_scoped_to_one_feed(db):
+    from admissions.outbox import reviewed
+
+    accept(db, parse(SAMPLE))
+    accept_result(db, result("M1", "P"))
+    with db:
+        db.execute("UPDATE admissions SET state='review'")
+        db.execute("UPDATE results SET state='review'")
+    assert sorted(reviewed(db)) == ["ADT:M1", "LAB:M1"]
+    with pytest.raises(ValueError):
+        replay(db, "M1")
+    assert originals(db, "ADT:M1") == [("Received M1", SAMPLE)]
+    assert len(originals(db, "LAB:M1")) == 1
+    replay(db, "LAB:M1")
+    assert reviewed(db) == ["ADT:M1"]
+
+
+def test_conflicting_historical_timestamp_requires_review(db):
+    accept_result(db, parse_result(FINAL))
+    accept_result(db, parse_result(CORRECTED))
+    with pytest.raises(Conflict, match="one report time"):
+        accept_result(db, result("R4", "F", "8.3", 20))
+
+
+def test_new_queue_cannot_overwrite_a_remote_correction(db):
+    with closing(sqlite3.connect(":memory:")) as remote:
+        partner = Partner(remote)
+        with httpx.Client(
+            base_url="https://p.invalid", transport=httpx.MockTransport(partner)
+        ) as client:
+            assert deliver(client, transaction(parse(SAMPLE))) == "sent"
+            send = partial(deliver_result, client)
+            assert send(parse_result(CORRECTED)) == "sent"
+            admit(db)
+            accept_result(db, parse_result(PRELIMINARY))
+            dispatch_results(db, send)
+            assert result_counts(db) == {"review": 1}
+            assert [v["status"] for v in partner.history(RESULT_ID)] == ["corrected"]
+
+
+def test_concurrent_remote_correction_wins(db):
+    with closing(sqlite3.connect(":memory:")) as remote:
+        partner = Partner(remote)
+        with httpx.Client(
+            base_url="https://p.invalid", transport=httpx.MockTransport(partner)
+        ) as writer:
+            assert deliver(writer, transaction(parse(SAMPLE))) == "sent"
+            assert deliver_result(writer, parse_result(PRELIMINARY)) == "sent"
+
+            def race(request):
+                if request.method == "POST":
+                    assert deliver_result(writer, parse_result(CORRECTED)) == "sent"
+                return partner(request)
+
+            with httpx.Client(
+                base_url="https://p.invalid", transport=httpx.MockTransport(race)
+            ) as client:
+                assert deliver_result(client, parse_result(FINAL)) == "review"
+            assert [v["status"] for v in partner.history(RESULT_ID)] == [
+                "preliminary",
+                "corrected",
+            ]

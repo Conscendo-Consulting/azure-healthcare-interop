@@ -3,6 +3,7 @@
 import hashlib
 import os
 import random
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -238,33 +239,35 @@ def dispatch(
     return True
 
 
-def replay(db: sqlite3.Connection, message: str) -> None:
-    """Requeue a reviewed delivery. Held results stay held."""
+def _split_key(key: str) -> tuple[str, str]:
+    match = re.fullmatch(r"(ADT|LAB):([A-Za-z0-9-]{1,48})", key)
+    if not match:
+        raise ValueError("Expected ADT:message or LAB:message")
+    return match[1], match[2]
+
+
+def replay(db: sqlite3.Connection, key: str) -> None:
+    """Requeue one reviewed delivery within its feed."""
+    feed, message = _split_key(key)
+    table = "admissions" if feed == "ADT" else "results"
     with db:
-        found = sum(
-            db.execute(
-                f"""
-                UPDATE {table} SET state='pending', attempts=0, eligible_at=unixepoch()
-                WHERE message=? AND state='review'
+        found = db.execute(
+            f"""
+            UPDATE {table} SET state='pending', attempts=0, eligible_at=unixepoch()
+            WHERE message=? AND state='review'
             """,
-                (message,),
-            ).rowcount
-            for table in ("admissions", "results")
-        )
-        if not found:
-            raise ValueError("Only reviewed items can be requeued")
+            (message,),
+        ).rowcount
+        if found != 1:
+            raise ValueError("Only one reviewed item can be requeued")
 
 
 def reviewed(db: sqlite3.Connection) -> list[str]:
     rows = db.execute("""
-        SELECT message FROM admissions WHERE state='review'
-        UNION SELECT message FROM results WHERE state='review'
+        SELECT 'ADT:' || message FROM admissions WHERE state='review'
+        UNION ALL SELECT 'LAB:' || message FROM results WHERE state='review'
     """)
     return [message for (message,) in rows]
-
-
-def counts(db: sqlite3.Connection) -> dict[str, int]:
-    return dict(db.execute("SELECT state, COUNT(*) FROM admissions GROUP BY state"))
 
 
 def report(db: sqlite3.Connection, *, now: int | None = None) -> list[dict]:
@@ -315,34 +318,42 @@ def originals(db: sqlite3.Connection, message: str) -> list[tuple[str, str]]:
     actor = f"uid:{os.getuid()}" if hasattr(os, "getuid") else os.getlogin()
     with db:
         db.execute("BEGIN IMMEDIATE")
-        found = db.execute(
-            """
-            SELECT a.message, e.raw FROM admissions a
-            LEFT JOIN events e ON e.message=a.message
-            WHERE a.message=? OR a.message IN (
-                SELECT original FROM conflict_links WHERE message=?
-            ) ORDER BY a.rowid
-        """,
-            (message, message),
-        ).fetchall()
-        records = [
-            (f"Received {key}", raw or "[Original unavailable]") for key, raw in found
-        ]
-        records.extend(
-            ("Conflicting", raw)
-            for (raw,) in db.execute(
-                "SELECT raw FROM conflicts WHERE message=? ORDER BY rowid", (message,)
+        feed, key = _split_key(message)
+        if feed == "ADT":
+            found = db.execute(
+                """
+                SELECT a.message, e.raw FROM admissions a
+                LEFT JOIN events e ON e.message=a.message
+                WHERE a.message=? OR a.message IN (
+                    SELECT original FROM conflict_links WHERE message=?
+                ) ORDER BY a.rowid
+            """,
+                (key, key),
+            ).fetchall()
+            records = [
+                (f"Received {key}", raw or "[Original unavailable]")
+                for key, raw in found
+            ]
+            records.extend(
+                ("Conflicting", raw)
+                for (raw,) in db.execute(
+                    "SELECT raw FROM conflicts WHERE message=? ORDER BY rowid", (key,)
+                )
             )
-        )
-        records.extend(
-            (f"Result {state}", raw)
-            for state, raw in db.execute(
-                "SELECT state, raw FROM results WHERE message=? ORDER BY rowid",
-                (message,),
-            )
-        )
+        else:
+            records = [
+                (f"Result {state}", raw)
+                for state, raw in db.execute(
+                    "SELECT state, raw FROM results WHERE message=? ORDER BY rowid",
+                    (key,),
+                )
+            ]
         db.execute(
             "INSERT INTO inspections VALUES (unixepoch(), ?, ?, ?)",
             (actor, message, len(records)),
         )
     return records
+
+
+def counts(db: sqlite3.Connection) -> dict[str, int]:
+    return dict(db.execute("SELECT state, COUNT(*) FROM admissions GROUP BY state"))

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Qualify replay and inspection IDs with `ADT:` or `LAB:`. Check remote Observation versions before writing.
+
 - Accept one numeric ORU^R01 lab result per message and write it as a FHIR Observation once its admission is confirmed.
 - Order result versions by report time and status. A late preliminary never replaces a correction, and unclear order or identity is held for an analyst.
 - **Report change.** `--report` adds `feed` and `reason` columns at the end, lists results with `waiting`, `held` and `superseded` states and names the oldest unfinished item on standard error.

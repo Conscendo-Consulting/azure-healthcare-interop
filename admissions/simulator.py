@@ -28,10 +28,22 @@ class Partner:
 
     def update(self, entry: dict, content: str) -> httpx.Response:
         """A conditional update. An identical repeat adds no version."""
-        identifier = parse_qs(entry["request"]["url"].partition("?")[2])["identifier"][
-            0
-        ]
         resource = entry["resource"]
+        ident = resource["identifier"][0]
+        identifier = ident["system"] + "|" + ident["value"]
+        versions = self.history(identifier)
+        request = entry["request"]
+        if request["method"] == "POST":
+            if versions or parse_qs(request["ifNoneExist"])["identifier"] != [
+                identifier
+            ]:
+                return httpx.Response(412)
+        elif (
+            not versions
+            or request["url"] != "Observation/" + _resource_id(identifier)
+            or request.get("ifMatch") != f'W/"{len(versions)}"'
+        ):
+            return httpx.Response(412)
         for kind, reference in (
             ("patients", resource["subject"]),
             ("encounters", resource["encounter"]),
@@ -66,7 +78,13 @@ class Partner:
     def search(self, request: httpx.Request) -> httpx.Response:
         identifier = request.url.params["identifier"]
         kind = request.url.path.strip("/")
-        if kind == "Patient":
+        if kind == "Observation":
+            versions = self.history(identifier)
+            resource = versions[-1] if versions else None
+            if resource:
+                resource["id"] = _resource_id(identifier)
+                resource["meta"]["versionId"] = str(len(versions))
+        elif kind == "Patient":
             row = self.db.execute(
                 "SELECT id FROM patients WHERE id=?", (identifier,)
             ).fetchone()
@@ -91,7 +109,7 @@ class Partner:
         if request.method == "GET":
             return self.search(request)
         entries = json.loads(request.content)["entry"]
-        if entries[0]["request"]["method"] == "PUT":
+        if entries[0]["resource"]["resourceType"] == "Observation":
             return self.update(entries[0], request.content.decode())
         patient, visit = entries
         if visit["resource"]["subject"]["reference"] != patient["fullUrl"]:

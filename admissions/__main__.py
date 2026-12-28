@@ -129,7 +129,7 @@ def main() -> None:
     requeue.add_argument(
         "--replay",
         action="append",
-        metavar="MESSAGE",
+        metavar="FEED:MESSAGE",
         help="Requeue a reviewed message ID in --queue. Repeat for more",
     )
     requeue.add_argument(
@@ -144,7 +144,7 @@ def main() -> None:
     )
     requeue.add_argument(
         "--inspect",
-        metavar="MESSAGE",
+        metavar="FEED:MESSAGE",
         help="Audit the lookup and print linked messages containing identifiers",
     )
     args = parser.parse_args()
@@ -172,8 +172,8 @@ def main() -> None:
                         file=sys.stderr,
                     )
                 return
-            if not re.fullmatch(r"[A-Za-z0-9-]{1,48}", args.inspect):
-                parser.error("Invalid message ID")
+            if not re.fullmatch(r"(ADT|LAB):[A-Za-z0-9-]{1,48}", args.inspect):
+                parser.error("Expected ADT:message or LAB:message")
             try:
                 found = originals(db, args.inspect)
             except (OSError, sqlite3.Error):

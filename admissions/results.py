@@ -17,7 +17,7 @@ def _decide(event: Result, versions: list[tuple]) -> tuple[str, str | None]:
     patient, visit, status, reported = max(versions, key=lambda row: row[3])
     if (event.patient, event.visit) != (patient, visit):
         return "held", "result moved to another patient or visit"
-    if event.reported_at == reported:
+    if any(event.reported_at == row[3] for row in versions):
         return "held", "two versions with one report time"
     if event.reported_at < reported:
         if RANK[event.status] > RANK[status]:

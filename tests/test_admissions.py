@@ -103,10 +103,10 @@ def test_manual_replay_after_retries_are_exhausted(db):
         dispatch(db, lambda _: "retry", now=start + attempt * MAX_WAIT)
     assert counts(db) == {"review": 1}
     dispatch(db, lambda _: pytest.fail("No automatic replay"))
-    replay(db, "M1")
+    replay(db, "ADT:M1")
     dispatch(db, lambda _: "sent")
     with pytest.raises(ValueError):
-        replay(db, "M1")
+        replay(db, "ADT:M1")
 
 
 @pytest.mark.parametrize(
@@ -373,12 +373,12 @@ def test_reviewed_items_can_be_requeued_from_the_command_line(
         )
         main()
 
-    run("--replay", "M2")
+    run("--replay", "ADT:M2")
     assert "{'pending': 1, 'review': 2}" in capsys.readouterr().out
     run("--replay-all")
     assert "{'pending': 3}" in capsys.readouterr().out
     with pytest.raises(SystemExit):
-        run("--replay", "missing")
+        run("--replay", "ADT:missing")
 
 
 @pytest.mark.parametrize(
@@ -566,10 +566,10 @@ def test_report_and_inspect_from_the_command_line(tmp_path, monkeypatch, capsys)
     assert out.splitlines()[0].startswith("facility,message,state,attempts")
     assert "NORTH,M1,pending" in out and "NORTH,M1,conflict" in out
     assert "P1" not in out and "V9" not in out
-    out = run("--inspect", "M1")
+    out = run("--inspect", "ADT:M1")
     assert "Received" in out and "Conflicting" in out and "V9" in out
     with pytest.raises(SystemExit):
-        run("--inspect", "missing")
+        run("--inspect", "ADT:missing")
 
 
 @pytest.mark.parametrize(
@@ -645,22 +645,22 @@ def test_inspection_links_visit_owner_and_audits_lookups(tmp_path, monkeypatch, 
         )
         main()
 
-    inspect("M2")
+    inspect("ADT:M2")
     printed = capsys.readouterr().out
     assert "|M1|" in printed and "|M2|" in printed
     with pytest.raises(SystemExit):
-        inspect("missing")
+        inspect("ADT:missing")
     with closing(sqlite3.connect(path)) as db:
         rows = db.execute(
             "SELECT message, records, actor, inspected_at FROM inspections ORDER BY rowid"
         ).fetchall()
-        assert [(m, n) for m, n, _, _ in rows] == [("M2", 2), ("missing", 0)]
+        assert [(m, n) for m, n, _, _ in rows] == [("ADT:M2", 2), ("ADT:missing", 0)]
         assert all(actor and stamp > 0 for _, _, actor, stamp in rows)
         db.execute(
             "CREATE TRIGGER refuse BEFORE INSERT ON inspections BEGIN SELECT RAISE(ABORT,'audit unavailable'); END"
         )
     with pytest.raises(SystemExit):
-        inspect("M2")
+        inspect("ADT:M2")
     assert capsys.readouterr().out == ""
 
 
@@ -678,7 +678,7 @@ def test_inspect_marks_unavailable_legacy_original(db):
         db.execute("DELETE FROM events")
     with pytest.raises(Conflict):
         accept(db, parse(SAMPLE.replace("M1", "M2").replace("P1", "P2")))
-    first, second = originals(db, "M2")
+    first, second = originals(db, "ADT:M2")
     assert first == ("Received M1", "[Original unavailable]")
     assert second[0] == "Conflicting" and "|M2|" in second[1]
 
@@ -701,7 +701,7 @@ def test_inspect_shows_control_characters_as_text(tmp_path, monkeypatch, capsys)
         initialize(db)
         accept(db, parse(raw))
     monkeypatch.setattr(
-        "sys.argv", ["admissions", "--queue", str(path), "--inspect", "M1"]
+        "sys.argv", ["admissions", "--queue", str(path), "--inspect", "ADT:M1"]
     )
     main()
     out = capsys.readouterr().out

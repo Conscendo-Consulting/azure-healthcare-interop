@@ -25,6 +25,7 @@ from admissions.outbox import (
     Conflict,
     accept,
     bind_partner,
+    dismiss,
     dispatch,
     initialize,
     oldest_waiting,
@@ -300,3 +301,46 @@ def test_concurrent_remote_correction_wins(db):
                 "preliminary",
                 "corrected",
             ]
+
+
+def test_dismissing_stale_versions_releases_the_ones_behind(db):
+    with closing(sqlite3.connect(":memory:")) as remote:
+        partner = Partner(remote)
+        with httpx.Client(
+            base_url="https://p.invalid", transport=httpx.MockTransport(partner)
+        ) as client:
+            assert deliver(client, transaction(parse(SAMPLE))) == "sent"
+            send = partial(deliver_result, client)
+            assert send(parse_result(CORRECTED)) == "sent"
+            admit(db)
+            for raw in (PRELIMINARY, FINAL, CORRECTED):
+                accept_result(db, parse_result(raw))
+            dispatch_results(db, send)
+            assert result_counts(db) == {"review": 1, "pending": 2}
+
+            # Replaying a stale version only sends it back to review.
+            replay(db, "LAB:R1")
+            dispatch_results(db, send)
+            assert result_counts(db) == {"review": 1, "pending": 2}
+
+            dismiss(db, "LAB:R1")
+            dispatch_results(db, send)
+            dismiss(db, "LAB:R2")
+            dispatch_results(db, send)
+            assert result_counts(db) == {"superseded": 2, "sent": 1}
+            assert [v["status"] for v in partner.history(RESULT_ID)] == ["corrected"]
+    audit = db.execute("SELECT actor, message FROM dismissals").fetchall()
+    assert [message for _, message in audit] == ["LAB:R1", "LAB:R2"]
+    assert all(actor for actor, _ in audit)
+
+
+@pytest.mark.parametrize("key", ["LAB:R1", "ADT:M1", "R1"])
+def test_only_a_reviewed_lab_result_can_be_dismissed(db, key):
+    accept(db, parse(SAMPLE))
+    accept_result(db, parse_result(PRELIMINARY))
+    with db:
+        db.execute("UPDATE admissions SET state='review'")
+    with pytest.raises(ValueError):
+        dismiss(db, key)
+    assert result_counts(db) == {"pending": 1}
+    assert db.execute("SELECT COUNT(*) FROM dismissals").fetchone() == (0,)

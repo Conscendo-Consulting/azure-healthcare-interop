@@ -17,6 +17,7 @@ from .outbox import (
     accept,
     bind_partner,
     counts,
+    dismiss,
     dispatch,
     initialize,
     oldest_waiting,
@@ -138,6 +139,11 @@ def main() -> None:
         help="Requeue every reviewed item in --queue",
     )
     requeue.add_argument(
+        "--dismiss",
+        metavar="LAB:MESSAGE",
+        help="Close a reviewed lab result without sending it, and record who did",
+    )
+    requeue.add_argument(
         "--report",
         action="store_true",
         help="Print CSV with message IDs, excluding patient and visit IDs",
@@ -183,6 +189,17 @@ def main() -> None:
             for label, raw in found:
                 print(label)
                 print(*map(_visible, raw.split("\r")), sep="\n")
+        return
+    if args.dismiss:
+        if args.fhir or not args.queue or not args.queue.is_file():
+            parser.error("Dismiss needs an existing --queue file and no --fhir")
+        with closing(sqlite3.connect(args.queue)) as db:
+            initialize(db)
+            try:
+                dismiss(db, args.dismiss)
+            except ValueError as error:
+                parser.error(f"{args.dismiss}: {error}")
+            print("Results:", result_counts(db))
         return
     if args.replay or args.replay_all:
         if args.fhir or not args.queue or not args.queue.is_file():

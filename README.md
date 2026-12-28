@@ -102,7 +102,7 @@ uv run python -m admissions --queue partner.sqlite --report
 
 The report lists each accepted admission, result and saved conflict with its state and age, and names the oldest unfinished item. It shows message IDs and omits patient and visit identifiers. Match it to the sending facility's log message by message, because equal totals can hide one missing and one duplicated.
 
-A result shows `waiting` until its admission is confirmed, `held` when an analyst must decide and `superseded` when a newer version already exists. A delivery in `review` can be [requeued after reconciliation](docs/operations.md#reconciliation). A `conflict` requires a source correction. Use a feed-qualified ID such as `--inspect ADT:M2` or `--inspect LAB:R1` to compare a conflict with the original admission. The command records the lookup before printing sensitive content. Restrict access to the queue and follow the [inspection procedure](docs/operations.md#inspecting-a-conflict).
+A result shows `waiting` until its admission is confirmed, `held` when an analyst must decide and `superseded` when a newer version already exists. A delivery in `review` can be [requeued after reconciliation](docs/operations.md#reconciliation), and a lab version the partner has already passed can be dismissed there. A `conflict` requires a source correction. Use a feed-qualified ID such as `--inspect ADT:M2` or `--inspect LAB:R1` to compare a conflict with the original admission. The command records the lookup before printing sensitive content. Restrict access to the queue and follow the [inspection procedure](docs/operations.md#inspecting-a-conflict).
 
 ## Architecture decisions
 

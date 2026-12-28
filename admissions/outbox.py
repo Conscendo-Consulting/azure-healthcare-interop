@@ -76,6 +76,11 @@ def initialize(db: sqlite3.Connection) -> None:
             message TEXT NOT NULL,
             records INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS dismissals (
+            dismissed_at INTEGER NOT NULL,
+            actor TEXT NOT NULL,
+            message TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS results (
             message TEXT NOT NULL,
             digest TEXT NOT NULL,
@@ -262,6 +267,29 @@ def replay(db: sqlite3.Connection, key: str) -> None:
             raise ValueError("Only one reviewed item can be requeued")
 
 
+def _actor() -> str:
+    return f"uid:{os.getuid()}" if hasattr(os, "getuid") else os.getlogin()
+
+
+def dismiss(db: sqlite3.Connection, key: str) -> None:
+    """Close a reviewed lab result without sending it, and record who did."""
+    feed, message = _split_key(key)
+    if feed != "LAB":
+        raise ValueError("Only a reviewed lab result can be dismissed")
+    actor = _actor()
+    with db:
+        found = db.execute(
+            """
+            UPDATE results SET state='superseded', reason='dismissed after review'
+            WHERE message=? AND state='review'
+            """,
+            (message,),
+        ).rowcount
+        if found != 1:
+            raise ValueError("Only one reviewed item can be dismissed")
+        db.execute("INSERT INTO dismissals VALUES (unixepoch(), ?, ?)", (actor, key))
+
+
 def reviewed(db: sqlite3.Connection) -> list[str]:
     rows = db.execute("""
         SELECT 'ADT:' || message FROM admissions WHERE state='review'
@@ -315,7 +343,7 @@ def oldest_waiting(rows: list[dict]) -> dict | None:
 
 def originals(db: sqlite3.Connection, message: str) -> list[tuple[str, str]]:
     """Commit a local audit record before returning any message to the CLI."""
-    actor = f"uid:{os.getuid()}" if hasattr(os, "getuid") else os.getlogin()
+    actor = _actor()
     with db:
         db.execute("BEGIN IMMEDIATE")
         feed, key = _split_key(message)

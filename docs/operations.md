@@ -35,7 +35,7 @@ Use the same queue file throughout recovery. Qualify each inspection and replay 
 | `conflict` | Compare the saved messages with the source. Replay cannot change a reserved message ID. |
 | `waiting` | A result has no confirmed admission for the same patient and visit. Check the admission feed. |
 | `held` | A result's order or identity is unclear. The `reason` column says why. Correct it with the lab and resend under a new message ID. Replay cannot release it. |
-| `superseded` | A newer version was already accepted. Nothing to send. |
+| `superseded` | A newer version was already accepted, or an analyst dismissed this one. Nothing to send. |
 | `sent` | Match the message ID to the source log. No further dispatch is due. |
 
 A successful dispatch can still leave intake conflicts in the report. Check those separately.
@@ -50,8 +50,9 @@ FROM admissions WHERE state != 'sent' GROUP BY state;
 1. Stop the single dispatcher. Run `uv run python -m admissions --queue partner.sqlite --report` and check states, conflicts and the oldest unfinished item, printed after the CSV on standard error. Never paste messages or identifiers into incident tickets.
 2. A 401 or 403 stops the pass and leaves work pending. Check the tenant, endpoint audience and role, then rerun. For 429, 5xx or an unreachable partner, the items stay pending and waits grow to five minutes, or longer when the partner sends `Retry-After` as seconds or an HTTP date (up to one hour). At the five-minute cap, retries vary by up to five seconds. A pass succeeds when no pending or review items remain, regardless of how many were sent. The caller schedules each pass, so run the command again periodically. An item moves to review after 100 transient failures.
 3. Within an authorized console compare both identifiers and the Encounter subject. If either conflicts, leave the item in review. If records agree or neither exists, requeue with `uv run python -m admissions --queue partner.sqlite --replay ADT:M2` and run the delivery command again. After a long outage, `--replay-all` requeues every reviewed item, so first confirm that none needs correction. The CLI retains the queue. An unbound older queue with existing work must be reconciled before using a new file.
-4. Follow the inspection procedure below for conflicts. Replaying a reviewed delivery does not resolve an intake conflict.
-5. For a mapping regression pause intake, preserve the database and revert to the previous mapping. Reconcile previously accepted resources with the partner before any correction.
+4. A lab version older than what the partner holds returns to review on every replay and blocks the versions behind it. This happens, for example, when the queue was lost and messages were fed again. After confirming that the partner's Observation is correct and newer, close it with `uv run python -m admissions --queue partner.sqlite --dismiss LAB:R1`. Nothing is sent. The queue records the OS account, time and message ID in `dismissals`. Do not dismiss a version the partner still needs. There is no undo.
+5. Follow the inspection procedure below for conflicts. Replaying a reviewed delivery does not resolve an intake conflict.
+6. For a mapping regression pause intake, preserve the database and revert to the previous mapping. Reconcile previously accepted resources with the partner before any correction.
 
 ## Inspecting a conflict
 

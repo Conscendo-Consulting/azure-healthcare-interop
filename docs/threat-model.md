@@ -13,6 +13,7 @@ The example uses synthetic data. Treat caller input and responses from external 
 | Untracked access | Commit the local account, time, requested message ID and record count before CLI inspection | Restrict direct file access and keep independent audit records in production |
 | Late or out-of-order result overwrites a correction | Order by report time and status, hold what disagrees and deliver one version at a time | Agree the version marker and status rules with the lab |
 | Result attached to the wrong patient | Require the same patient and visit as a confirmed admission and read both records back before writing | Match identity with the sending facility. This sample has no patient matching |
+| A result the partner still needs is dismissed | Only a reviewed lab result can be dismissed, and the account, time and message ID are recorded | Restrict write access to the queue file and check the partner's Observation first. A dismissal has no undo |
 | Changed message reuses an ID | Compare content apart from MSH-7 and reserve quarantined IDs | Resolve conflicts with the sending facility and assign corrections a fresh ID |
 
 ## Verification

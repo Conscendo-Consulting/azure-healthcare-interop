@@ -84,7 +84,7 @@ A malformed compressed acknowledgment leaves the remote outcome unknown. The dis
 | Security | A forged facility ID could link the wrong person. Authenticate partners and partition identifiers by trusted connection. Use private connectivity, managed identity, encrypted storage and access auditing. |
 | Operational excellence | Alert on oldest pending age, rejection and review counts. Keep payloads and stable identifiers out of logs. |
 | Performance efficiency | Default batch size is 50. Measure partner latency, pace retries with jitter and preserve visit ordering when scaling. |
-| Cost optimization | At 1,000 new visits per day, budget 30,000 monthly transaction requests and up to 60,000 resource creates before retries. Price service hours, throughput, storage, backups and logs separately. |
+| Cost optimization | At 1,000 new visits per day, budget 30,000 monthly transaction requests and up to 60,000 resource creates before retries. Each lab result version adds up to four requests (two reads of the admission's records, one Observation search and one transaction) and one resource write. Price service hours, throughput, storage, backups and logs separately. |
 
 ## Clean up
 

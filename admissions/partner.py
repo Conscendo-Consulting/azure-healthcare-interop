@@ -11,7 +11,7 @@ from urllib.parse import parse_qs
 import httpx
 
 from .mapping import Admission, Result, observation, transaction
-from .outbox import Outcome, RetryAfter
+from .outbox import NewerObservation, Outcome, RetryAfter
 
 HEADERS = {"Accept": "application/fhir+json"}
 MAX_RETRY_AFTER = 3600
@@ -104,7 +104,9 @@ def _search_match(result: dict) -> dict:
     return match
 
 
-def _guard_result(client: httpx.Client, entry: dict) -> Outcome | None:
+def _guard_result(
+    client: httpx.Client, entry: dict
+) -> Outcome | NewerObservation | None:
     """Prepare a create-only or version-checked write. Fail closed on ambiguity."""
     resource = entry["resource"]
     query = entry["request"]["ifNoneExist"]
@@ -159,10 +161,26 @@ def _guard_result(client: httpx.Client, entry: dict) -> Outcome | None:
             "final": {"corrected"},
             "corrected": {"corrected"},
         }
-        if stamp > incoming or resource["status"] not in allowed[old["status"]]:
-            return "review"
         key, version = old["id"], old["meta"]["versionId"]
         if not all(re.fullmatch(r"[A-Za-z0-9.-]{1,64}", s) for s in (key, version)):
+            return "review"
+        if stamp > incoming:
+            # A later clock alone cannot resolve a status regression or an
+            # ambiguous replacement of a final value.
+            if old["status"] not in allowed[resource["status"]]:
+                return "review"
+            quantity = old["valueQuantity"]
+            if (
+                not re.fullmatch(
+                    r"-?(0|[1-9][0-9]{0,8})(\.[0-9]{1,6})?", str(quantity["value"])
+                )
+                or quantity.get("code") != resource["valueQuantity"]["code"]
+                or quantity.get("system") != resource["valueQuantity"]["system"]
+                or "comparator" in quantity
+            ):
+                return "review"
+            return NewerObservation(version)
+        if resource["status"] not in allowed[old["status"]]:
             return "review"
         entry["request"] = {
             "method": "PUT",
@@ -174,7 +192,7 @@ def _guard_result(client: httpx.Client, entry: dict) -> Outcome | None:
         return "review"
 
 
-def deliver_result(client: httpx.Client, result: Result) -> Outcome:
+def deliver_result(client: httpx.Client, result: Result) -> Outcome | NewerObservation:
     """Confirm the admission's records, then write this version of the result."""
     admission = transaction(Admission(result.message, result.patient, result.visit))
     linked = _find_linked(client, admission)

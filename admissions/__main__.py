@@ -141,7 +141,7 @@ def main() -> None:
     requeue.add_argument(
         "--dismiss",
         metavar="LAB:MESSAGE",
-        help="Close a reviewed lab result without sending it, and record who did",
+        help="Close a confirmed stale lab result with --justification",
     )
     requeue.add_argument(
         "--report",
@@ -153,7 +153,13 @@ def main() -> None:
         metavar="FEED:MESSAGE",
         help="Audit the lookup and print linked messages containing identifiers",
     )
+    parser.add_argument(
+        "--justification",
+        help="Non-sensitive reason for dismissal, up to 240 characters",
+    )
     args = parser.parse_args()
+    if (args.dismiss is None) != (args.justification is None) or args.dismiss == "":
+        parser.error("Use --dismiss LAB:MESSAGE and --justification together")
     if args.report or args.inspect:
         if args.fhir or not args.queue or not args.queue.is_file():
             parser.error("Reports need an existing --queue file and no --fhir")
@@ -196,7 +202,7 @@ def main() -> None:
         with closing(sqlite3.connect(args.queue)) as db:
             initialize(db)
             try:
-                dismiss(db, args.dismiss)
+                dismiss(db, args.dismiss, args.justification)
             except ValueError as error:
                 parser.error(f"{args.dismiss}: {error}")
             print("Results:", result_counts(db))

@@ -152,6 +152,10 @@ def test_outage_keeps_results_pending_until_the_retry_limit(db):
         assert result_counts(db) == {"pending": 1}
         dispatch_results(db, lambda _: "retry", now=1 + attempt * MAX_WAIT)
     assert result_counts(db) == {"review": 1}
+    assert report(db)[-1]["reason"] == "retry limit reached"
+    with pytest.raises(ValueError, match="confirmed newer"):
+        dismiss(db, "LAB:R1", "Reviewed")
+    assert result_counts(db) == {"review": 1}
 
 
 def test_refused_authorization_stops_without_counting_an_attempt(db):
@@ -319,19 +323,28 @@ def test_dismissing_stale_versions_releases_the_ones_behind(db):
             assert result_counts(db) == {"review": 1, "pending": 2}
 
             # Replaying a stale version only sends it back to review.
+            assert report(db)[1]["reason"] == "newer partner version confirmed"
+            replay(db, "LAB:R1")
+            dispatch_results(db, lambda _: "review")
+            with pytest.raises(ValueError, match="confirmed newer"):
+                dismiss(db, "LAB:R1", "Old evidence must not apply")
             replay(db, "LAB:R1")
             dispatch_results(db, send)
             assert result_counts(db) == {"review": 1, "pending": 2}
 
-            dismiss(db, "LAB:R1")
+            dismiss(db, "LAB:R1", "Verified correction")
             dispatch_results(db, send)
-            dismiss(db, "LAB:R2")
+            dismiss(db, "LAB:R2", "Verified correction")
             dispatch_results(db, send)
             assert result_counts(db) == {"superseded": 2, "sent": 1}
             assert [v["status"] for v in partner.history(RESULT_ID)] == ["corrected"]
     audit = db.execute("SELECT actor, message FROM dismissals").fetchall()
     assert [message for _, message in audit] == ["LAB:R1", "LAB:R2"]
     assert all(actor for actor, _ in audit)
+    assert (
+        db.execute("SELECT justification, partner_version FROM dismissals").fetchall()
+        == [("Verified correction", "1")] * 2
+    )
 
 
 @pytest.mark.parametrize("key", ["LAB:R1", "ADT:M1", "R1"])
@@ -341,6 +354,94 @@ def test_only_a_reviewed_lab_result_can_be_dismissed(db, key):
     with db:
         db.execute("UPDATE admissions SET state='review'")
     with pytest.raises(ValueError):
-        dismiss(db, key)
+        dismiss(db, key, "Reviewed")
     assert result_counts(db) == {"pending": 1}
     assert db.execute("SELECT COUNT(*) FROM dismissals").fetchone() == (0,)
+
+
+def test_generic_review_is_not_dismissible(db):
+    admit(db)
+    accept_result(db, parse_result(CORRECTED))
+    dispatch_results(db, lambda _: "review")
+    with pytest.raises(ValueError):
+        dismiss(db, "LAB:R3", "Reviewed")
+    assert result_counts(db) == {"review": 1}
+
+
+def test_dismissal_needs_a_reason_and_a_successful_audit(db):
+    from admissions.outbox import NewerObservation
+
+    admit(db)
+    accept_result(db, parse_result(PRELIMINARY))
+    dispatch_results(db, lambda _: NewerObservation("17"))
+    for note in (" ", "x" * 241, "multiple\nlines"):
+        with pytest.raises(ValueError, match="justification"):
+            dismiss(db, "LAB:R1", note)
+    db.execute(
+        "CREATE TRIGGER refuse BEFORE INSERT ON dismissals BEGIN SELECT RAISE(ABORT, 'no audit'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        dismiss(db, "LAB:R1", "Confirmed newer version")
+    assert result_counts(db) == {"review": 1}
+    assert db.execute("SELECT COUNT(*) FROM dismissals").fetchone() == (0,)
+
+
+def test_upgrade_never_infers_staleness(db):
+    admit(db)
+    accept_result(db, parse_result(PRELIMINARY))
+    with db:
+        db.execute("UPDATE results SET state='review'")
+        db.execute("ALTER TABLE results DROP COLUMN partner_version")
+        db.execute("ALTER TABLE dismissals DROP COLUMN partner_version")
+        db.execute("ALTER TABLE dismissals DROP COLUMN justification")
+        db.execute("INSERT INTO dismissals VALUES (1, 'operator', 'LAB:old')")
+    initialize(db)
+    initialize(db)
+    with pytest.raises(ValueError, match="confirmed newer"):
+        dismiss(db, "LAB:R1", "Reviewed")
+    assert db.execute("SELECT message, justification FROM dismissals").fetchall() == [
+        ("LAB:old", None)
+    ]
+
+
+def test_later_preliminary_does_not_authorize_dismissing_a_correction(db):
+    with closing(sqlite3.connect(":memory:")) as remote:
+        partner = Partner(remote)
+        with httpx.Client(
+            base_url="https://p.invalid", transport=httpx.MockTransport(partner)
+        ) as client:
+            assert deliver(client, transaction(parse(SAMPLE))) == "sent"
+            send = partial(deliver_result, client)
+            assert send(result("NEW", "P", minute=55)) == "sent"
+            admit(db)
+            accept_result(db, parse_result(CORRECTED))
+            dispatch_results(db, send)
+            with pytest.raises(ValueError, match="confirmed newer"):
+                dismiss(db, "LAB:R3", "Reviewed")
+            assert result_counts(db) == {"review": 1}
+
+
+def test_dismiss_command_requires_justification(tmp_path, monkeypatch):
+    from admissions.__main__ import main
+    from admissions.outbox import NewerObservation
+
+    path = tmp_path / "test.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        initialize(db)
+        admit(db)
+        accept_result(db, parse_result(PRELIMINARY))
+        dispatch_results(db, lambda _: NewerObservation("42"))
+        command = ["admissions", "--queue", str(path), "--dismiss", "LAB:R1"]
+        monkeypatch.setattr("sys.argv", command)
+        with pytest.raises(SystemExit) as failure:
+            main()
+        assert failure.value.code == 2
+        assert result_counts(db) == {"review": 1}
+        monkeypatch.setattr(
+            "sys.argv", [*command, "--justification", "Checked partner"]
+        )
+        main()
+        assert result_counts(db) == {"superseded": 1}
+        assert db.execute(
+            "SELECT justification,partner_version FROM dismissals"
+        ).fetchone() == ("Checked partner", "42")

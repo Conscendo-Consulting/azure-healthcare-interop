@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable
 
 from .mapping import Result
-from .outbox import Conflict, Outcome, _digest, _schedule
+from .outbox import STALE, Conflict, NewerObservation, Outcome, _digest, _schedule
 
 RANK = {"P": 0, "F": 1, "C": 2}
 
@@ -108,7 +108,7 @@ READY = """
 
 def dispatch_results(
     db: sqlite3.Connection,
-    send: Callable[[Result], Outcome],
+    send: Callable[[Result], Outcome | NewerObservation],
     limit: int = 50,
     *,
     now: int | None = None,
@@ -131,11 +131,30 @@ def dispatch_results(
         if outcome == "blocked":
             return False
         finished = int(time.time()) if now is None else now
-        state, eligible = _schedule(outcome, tries, finished)
+        reason = version = None
+        if isinstance(outcome, NewerObservation):
+            state, eligible = "review", finished
+            reason, version = STALE, outcome.version
+        else:
+            state, eligible = _schedule(outcome, tries, finished)
+            if state == "review":
+                reason = (
+                    "delivery requires review"
+                    if outcome == "review"
+                    else "retry limit reached"
+                )
         with db:
             db.execute(
-                "UPDATE results SET attempts=attempts+1, state=?, eligible_at=?, sent_at=? WHERE rowid=?",
-                (state, eligible, finished if state == "sent" else None, key),
+                """UPDATE results SET attempts=attempts+1, state=?, eligible_at=?, sent_at=?,
+                   reason=?, partner_version=? WHERE rowid=?""",
+                (
+                    state,
+                    eligible,
+                    finished if state == "sent" else None,
+                    reason,
+                    version,
+                    key,
+                ),
             )
     return True
 

@@ -29,6 +29,14 @@ class RetryAfter:
 Outcome = Literal["sent", "retry", "review", "blocked"] | RetryAfter
 
 
+STALE = "newer partner version confirmed"
+
+
+@dataclass(frozen=True)
+class NewerObservation:
+    version: str
+
+
 class Conflict(ValueError):
     """A control ID changed meaning or a visit belongs to another patient."""
 
@@ -111,6 +119,19 @@ def initialize(db: sqlite3.Connection) -> None:
             PRIMARY KEY (message, digest)
         );
     """)
+
+    # Preserve pre-upgrade reviews and audit rows without inferring evidence.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if "partner_version" not in {
+            row[1] for row in db.execute("PRAGMA table_info(results)")
+        }:
+            db.execute("ALTER TABLE results ADD COLUMN partner_version TEXT")
+        if "justification" not in {
+            row[1] for row in db.execute("PRAGMA table_info(dismissals)")
+        }:
+            db.execute("ALTER TABLE dismissals ADD COLUMN justification TEXT")
+            db.execute("ALTER TABLE dismissals ADD COLUMN partner_version TEXT")
 
 
 def bind_partner(db: sqlite3.Connection, origin: str) -> None:
@@ -255,10 +276,11 @@ def replay(db: sqlite3.Connection, key: str) -> None:
     """Requeue one reviewed delivery within its feed."""
     feed, message = _split_key(key)
     table = "admissions" if feed == "ADT" else "results"
+    reset = ", reason=NULL, partner_version=NULL" if feed == "LAB" else ""
     with db:
         found = db.execute(
             f"""
-            UPDATE {table} SET state='pending', attempts=0, eligible_at=unixepoch()
+            UPDATE {table} SET state='pending', attempts=0, eligible_at=unixepoch(){reset}
             WHERE message=? AND state='review'
             """,
             (message,),
@@ -271,23 +293,31 @@ def _actor() -> str:
     return f"uid:{os.getuid()}" if hasattr(os, "getuid") else os.getlogin()
 
 
-def dismiss(db: sqlite3.Connection, key: str) -> None:
-    """Close a reviewed lab result without sending it, and record who did."""
+def dismiss(db: sqlite3.Connection, key: str, justification: str) -> None:
+    """Close only a stale lab review, atomically with its audit record."""
     feed, message = _split_key(key)
     if feed != "LAB":
-        raise ValueError("Only a reviewed lab result can be dismissed")
+        raise ValueError("Only lab results can be dismissed")
+    note = justification.strip()
+    if not note or len(note) > 240 or not note.isprintable():
+        raise ValueError("Provide a single-line justification of 1 to 240 characters")
     actor = _actor()
     with db:
-        found = db.execute(
+        rows = db.execute(
             """
             UPDATE results SET state='superseded', reason='dismissed after review'
-            WHERE message=? AND state='review'
+            WHERE message=? AND state='review' AND reason=? AND partner_version IS NOT NULL
+            RETURNING partner_version
             """,
-            (message,),
-        ).rowcount
-        if found != 1:
-            raise ValueError("Only one reviewed item can be dismissed")
-        db.execute("INSERT INTO dismissals VALUES (unixepoch(), ?, ?)", (actor, key))
+            (message, STALE),
+        ).fetchall()
+        if len(rows) != 1:
+            raise ValueError("Dismissal requires a confirmed newer partner version")
+        db.execute(
+            """INSERT INTO dismissals (dismissed_at, actor, message, justification, partner_version)
+               VALUES (unixepoch(), ?, ?, ?, ?)""",
+            (actor, key, note, rows[0][0]),
+        )
 
 
 def reviewed(db: sqlite3.Connection) -> list[str]:

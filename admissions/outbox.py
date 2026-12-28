@@ -3,6 +3,7 @@
 import hashlib
 import os
 import random
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -14,6 +15,8 @@ from .mapping import Admission, transaction
 # Waits double from one second to five minutes, so 100 attempts span about 7.7 hours.
 MAX_WAIT = 300
 MAX_ATTEMPTS = 100
+# Nothing further will happen to these, so they have no backlog age.
+DONE = {"sent", "superseded"}
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,14 @@ class RetryAfter:
 
 
 Outcome = Literal["sent", "retry", "review", "blocked"] | RetryAfter
+
+
+STALE = "newer partner version confirmed"
+
+
+@dataclass(frozen=True)
+class NewerObservation:
+    version: str
 
 
 class Conflict(ValueError):
@@ -73,6 +84,33 @@ def initialize(db: sqlite3.Connection) -> None:
             message TEXT NOT NULL,
             records INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS dismissals (
+            dismissed_at INTEGER NOT NULL,
+            actor TEXT NOT NULL,
+            message TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS results (
+            message TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            patient TEXT NOT NULL,
+            visit TEXT NOT NULL,
+            filler TEXT NOT NULL,
+            code TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('P', 'F', 'C')),
+            value TEXT NOT NULL,
+            unit TEXT NOT NULL,
+            reported_at INTEGER NOT NULL,
+            raw TEXT NOT NULL,
+            state TEXT NOT NULL
+                CHECK(state IN ('pending', 'sent', 'review', 'held', 'superseded')),
+            reason TEXT,
+            received_at INTEGER NOT NULL,
+            eligible_at INTEGER NOT NULL,
+            sent_at INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (message, digest)
+        );
+        CREATE INDEX IF NOT EXISTS by_result ON results(filler, code, reported_at);
         CREATE TABLE IF NOT EXISTS conflicts (
             message TEXT NOT NULL,
             raw TEXT NOT NULL,
@@ -81,6 +119,19 @@ def initialize(db: sqlite3.Connection) -> None:
             PRIMARY KEY (message, digest)
         );
     """)
+
+    # Preserve pre-upgrade reviews and audit rows without inferring evidence.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if "partner_version" not in {
+            row[1] for row in db.execute("PRAGMA table_info(results)")
+        }:
+            db.execute("ALTER TABLE results ADD COLUMN partner_version TEXT")
+        if "justification" not in {
+            row[1] for row in db.execute("PRAGMA table_info(dismissals)")
+        }:
+            db.execute("ALTER TABLE dismissals ADD COLUMN justification TEXT")
+            db.execute("ALTER TABLE dismissals ADD COLUMN partner_version TEXT")
 
 
 def bind_partner(db: sqlite3.Connection, origin: str) -> None:
@@ -91,7 +142,12 @@ def bind_partner(db: sqlite3.Connection, origin: str) -> None:
         rows = db.execute("SELECT origin FROM destination").fetchall()
         if rows == [(origin,)]:
             return
-        if rows or db.execute("SELECT 1 FROM admissions LIMIT 1").fetchone():
+        if (
+            rows
+            or db.execute(
+                "SELECT 1 FROM admissions UNION ALL SELECT 1 FROM results LIMIT 1"
+            ).fetchone()
+        ):
             raise Conflict("Use a fresh queue for each partner")
         db.execute("INSERT INTO destination VALUES (?)", (origin,))
 
@@ -161,6 +217,18 @@ def accept(db: sqlite3.Connection, event: Admission, *, now: int | None = None) 
     return True
 
 
+def _schedule(outcome: Outcome, attempts: int, finished: int) -> tuple[str, int]:
+    """Turn a delivery outcome into the next state and the earliest retry time."""
+    if outcome != "retry" and not isinstance(outcome, RetryAfter):
+        return outcome, finished
+    asked = outcome.seconds if isinstance(outcome, RetryAfter) else 0
+    delay = min(2 ** min(attempts, 16), MAX_WAIT)
+    if delay == MAX_WAIT:
+        delay -= random.randint(0, 5)
+    state = "review" if attempts + 1 >= MAX_ATTEMPTS else "pending"
+    return state, finished + max(asked, delay)
+
+
 def dispatch(
     db: sqlite3.Connection,
     send: Callable[[dict], Outcome],
@@ -188,14 +256,7 @@ def dispatch(
         if state == "blocked":
             return False
         finished = int(time.time()) if now is None else now
-        eligible = finished
-        if state == "retry" or isinstance(state, RetryAfter):
-            asked = state.seconds if isinstance(state, RetryAfter) else 0
-            delay = min(2 ** min(attempts, 16), MAX_WAIT)
-            if delay == MAX_WAIT:
-                delay -= random.randint(0, 5)
-            eligible += max(asked, delay)
-            state = "review" if attempts + 1 >= MAX_ATTEMPTS else "pending"
+        state, eligible = _schedule(state, attempts, finished)
         with db:
             db.execute(
                 "UPDATE admissions SET attempts=attempts+1, state=?, eligible_at=?, sent_at=? WHERE message=?",
@@ -204,80 +265,153 @@ def dispatch(
     return True
 
 
-def replay(db: sqlite3.Connection, message: str) -> None:
+def _split_key(key: str) -> tuple[str, str]:
+    match = re.fullmatch(r"(ADT|LAB):([A-Za-z0-9-]{1,48})", key)
+    if not match:
+        raise ValueError("Expected ADT:message or LAB:message")
+    return match[1], match[2]
+
+
+def replay(db: sqlite3.Connection, key: str) -> None:
+    """Requeue one reviewed delivery within its feed."""
+    feed, message = _split_key(key)
+    table = "admissions" if feed == "ADT" else "results"
+    reset = ", reason=NULL, partner_version=NULL" if feed == "LAB" else ""
     with db:
-        result = db.execute(
-            """
-            UPDATE admissions SET state='pending', attempts=0, eligible_at=unixepoch()
+        found = db.execute(
+            f"""
+            UPDATE {table} SET state='pending', attempts=0, eligible_at=unixepoch(){reset}
             WHERE message=? AND state='review'
-        """,
+            """,
             (message,),
+        ).rowcount
+        if found != 1:
+            raise ValueError("Only one reviewed item can be requeued")
+
+
+def _actor() -> str:
+    return f"uid:{os.getuid()}" if hasattr(os, "getuid") else os.getlogin()
+
+
+def dismiss(db: sqlite3.Connection, key: str, justification: str) -> None:
+    """Close only a stale lab review, atomically with its audit record."""
+    feed, message = _split_key(key)
+    if feed != "LAB":
+        raise ValueError("Only lab results can be dismissed")
+    note = justification.strip()
+    if not note or len(note) > 240 or not note.isprintable():
+        raise ValueError("Provide a single-line justification of 1 to 240 characters")
+    actor = _actor()
+    with db:
+        rows = db.execute(
+            """
+            UPDATE results SET state='superseded', reason='dismissed after review'
+            WHERE message=? AND state='review' AND reason=? AND partner_version IS NOT NULL
+            RETURNING partner_version
+            """,
+            (message, STALE),
+        ).fetchall()
+        if len(rows) != 1:
+            raise ValueError("Dismissal requires a confirmed newer partner version")
+        db.execute(
+            """INSERT INTO dismissals (dismissed_at, actor, message, justification, partner_version)
+               VALUES (unixepoch(), ?, ?, ?, ?)""",
+            (actor, key, note, rows[0][0]),
         )
-        if not result.rowcount:
-            raise ValueError("Only reviewed items can be requeued")
 
 
 def reviewed(db: sqlite3.Connection) -> list[str]:
-    rows = db.execute(
-        "SELECT message FROM admissions WHERE state='review' ORDER BY rowid"
-    )
+    rows = db.execute("""
+        SELECT 'ADT:' || message FROM admissions WHERE state='review'
+        UNION ALL SELECT 'LAB:' || message FROM results WHERE state='review'
+    """)
     return [message for (message,) in rows]
-
-
-def counts(db: sqlite3.Connection) -> dict[str, int]:
-    return dict(db.execute("SELECT state, COUNT(*) FROM admissions GROUP BY state"))
 
 
 def report(db: sqlite3.Connection, *, now: int | None = None) -> list[dict]:
     """Include message IDs and omit patient IDs, visit IDs and message bodies."""
     tick = int(time.time()) if now is None else now
     rows = db.execute("""
-        SELECT message, state, attempts, received_at, sent_at FROM admissions
-        ORDER BY rowid
+        SELECT 'ADT', message, state, attempts, received_at, sent_at, NULL
+        FROM admissions ORDER BY rowid
     """).fetchall()
     rows += db.execute("""
-        SELECT message, 'conflict', 0, received_at, NULL FROM conflicts ORDER BY rowid
+        SELECT 'ADT', message, 'conflict', 0, received_at, NULL, NULL
+        FROM conflicts ORDER BY rowid
+    """).fetchall()
+    # A pending result whose admission is not confirmed cannot be sent yet.
+    rows += db.execute("""
+        SELECT 'LAB', r.message,
+            CASE WHEN r.state='pending' AND NOT EXISTS (
+                SELECT 1 FROM admissions a WHERE a.patient=r.patient
+                    AND a.visit=r.visit AND a.state='sent'
+            ) THEN 'waiting' ELSE r.state END,
+            r.attempts, r.received_at, r.sent_at, r.reason
+        FROM results r ORDER BY r.rowid
     """).fetchall()
     return [
         {
             "facility": "NORTH",
+            "feed": feed,
             "message": message,
             "state": state,
+            "reason": reason,
             "attempts": attempts,
             "received_at": received or None,
             "sent_at": sent,
-            "age_seconds": tick - received if state != "sent" and received else None,
+            "age_seconds": tick - received if state not in DONE and received else None,
         }
-        for message, state, attempts, received, sent in rows
+        for feed, message, state, attempts, received, sent, reason in rows
     ]
+
+
+def oldest_waiting(rows: list[dict]) -> dict | None:
+    """The unfinished report row that has waited longest."""
+    ages = [row for row in rows if row["age_seconds"] is not None]
+    return max(ages, key=lambda row: row["age_seconds"], default=None)
 
 
 def originals(db: sqlite3.Connection, message: str) -> list[tuple[str, str]]:
     """Commit a local audit record before returning any message to the CLI."""
-    actor = f"uid:{os.getuid()}" if hasattr(os, "getuid") else os.getlogin()
+    actor = _actor()
     with db:
         db.execute("BEGIN IMMEDIATE")
-        found = db.execute(
-            """
-            SELECT a.message, e.raw FROM admissions a
-            LEFT JOIN events e ON e.message=a.message
-            WHERE a.message=? OR a.message IN (
-                SELECT original FROM conflict_links WHERE message=?
-            ) ORDER BY a.rowid
-        """,
-            (message, message),
-        ).fetchall()
-        records = [
-            (f"Received {key}", raw or "[Original unavailable]") for key, raw in found
-        ]
-        records.extend(
-            ("Conflicting", raw)
-            for (raw,) in db.execute(
-                "SELECT raw FROM conflicts WHERE message=? ORDER BY rowid", (message,)
+        feed, key = _split_key(message)
+        if feed == "ADT":
+            found = db.execute(
+                """
+                SELECT a.message, e.raw FROM admissions a
+                LEFT JOIN events e ON e.message=a.message
+                WHERE a.message=? OR a.message IN (
+                    SELECT original FROM conflict_links WHERE message=?
+                ) ORDER BY a.rowid
+            """,
+                (key, key),
+            ).fetchall()
+            records = [
+                (f"Received {key}", raw or "[Original unavailable]")
+                for key, raw in found
+            ]
+            records.extend(
+                ("Conflicting", raw)
+                for (raw,) in db.execute(
+                    "SELECT raw FROM conflicts WHERE message=? ORDER BY rowid", (key,)
+                )
             )
-        )
+        else:
+            records = [
+                (f"Result {state}", raw)
+                for state, raw in db.execute(
+                    "SELECT state, raw FROM results WHERE message=? ORDER BY rowid",
+                    (key,),
+                )
+            ]
         db.execute(
             "INSERT INTO inspections VALUES (unixepoch(), ?, ?, ?)",
             (actor, message, len(records)),
         )
     return records
+
+
+def counts(db: sqlite3.Connection) -> dict[str, int]:
+    return dict(db.execute("SELECT state, COUNT(*) FROM admissions GROUP BY state"))

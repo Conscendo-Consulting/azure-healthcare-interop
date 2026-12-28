@@ -1,4 +1,4 @@
-"""Offline partner for the conditional creates and searches used here."""
+"""Offline partner for the conditional writes and searches used here."""
 
 import json
 import sqlite3
@@ -15,11 +15,76 @@ class Partner:
         db.execute(
             "CREATE TABLE IF NOT EXISTS encounters (id TEXT PRIMARY KEY, patient TEXT NOT NULL)"
         )
+        # One row per version, so earlier results stay readable.
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS observations (id TEXT NOT NULL, body TEXT NOT NULL)"
+        )
+
+    def history(self, identifier: str) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT body FROM observations WHERE id=? ORDER BY rowid", (identifier,)
+        )
+        return [json.loads(body, parse_float=str) for (body,) in rows]
+
+    def update(self, entry: dict, content: str) -> httpx.Response:
+        """A conditional update. An identical repeat adds no version."""
+        resource = entry["resource"]
+        ident = resource["identifier"][0]
+        identifier = ident["system"] + "|" + ident["value"]
+        versions = self.history(identifier)
+        request = entry["request"]
+        if request["method"] == "POST":
+            if versions or parse_qs(request["ifNoneExist"])["identifier"] != [
+                identifier
+            ]:
+                return httpx.Response(412)
+        elif (
+            not versions
+            or request["url"] != "Observation/" + _resource_id(identifier)
+            or request.get("ifMatch") != f'W/"{len(versions)}"'
+        ):
+            return httpx.Response(412)
+        for kind, reference in (
+            ("patients", resource["subject"]),
+            ("encounters", resource["encounter"]),
+        ):
+            known = self.db.execute(f"SELECT id FROM {kind}").fetchall()
+            if reference["reference"].partition("/")[2] not in {
+                _resource_id(row[0]) for row in known
+            }:
+                return httpx.Response(422)
+        body = json.dumps(
+            json.loads(content, parse_float=str)["entry"][0]["resource"], sort_keys=True
+        )
+        with self.db:
+            last = self.db.execute(
+                "SELECT body FROM observations WHERE id=? ORDER BY rowid DESC LIMIT 1",
+                (identifier,),
+            ).fetchone()
+            if last != (body,):
+                self.db.execute(
+                    "INSERT INTO observations VALUES (?, ?)", (identifier, body)
+                )
+        status = "200 OK" if last else "201 Created"
+        return httpx.Response(
+            200,
+            json={
+                "resourceType": "Bundle",
+                "type": "transaction-response",
+                "entry": [{"response": {"status": status}}],
+            },
+        )
 
     def search(self, request: httpx.Request) -> httpx.Response:
         identifier = request.url.params["identifier"]
         kind = request.url.path.strip("/")
-        if kind == "Patient":
+        if kind == "Observation":
+            versions = self.history(identifier)
+            resource = versions[-1] if versions else None
+            if resource:
+                resource["id"] = _resource_id(identifier)
+                resource["meta"]["versionId"] = str(len(versions))
+        elif kind == "Patient":
             row = self.db.execute(
                 "SELECT id FROM patients WHERE id=?", (identifier,)
             ).fetchone()
@@ -43,7 +108,10 @@ class Partner:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             return self.search(request)
-        patient, visit = json.loads(request.content)["entry"]
+        entries = json.loads(request.content)["entry"]
+        if entries[0]["resource"]["resourceType"] == "Observation":
+            return self.update(entries[0], request.content.decode())
+        patient, visit = entries
         if visit["resource"]["subject"]["reference"] != patient["fullUrl"]:
             return httpx.Response(422)
         patient_id, visit_id = (

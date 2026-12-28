@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Qualify replay and inspection IDs with `ADT:` or `LAB:`. Check remote Observation versions before writing.
+- Require `--dismiss LAB:message --justification "reason"` and a confirmed newer partner version. Record the version and reason with the dismissal. Exhausted retries remain in review.
+- Accept one numeric ORU^R01 lab result per message and write it as a FHIR Observation once its admission is confirmed.
+- Order result versions by report time and status. A late preliminary never replaces a correction, and unclear order or identity is held for an analyst.
+- **Report change.** `--report` adds `feed` and `reason` columns at the end, lists results with `waiting`, `held` and `superseded` states and names the oldest unfinished item on standard error.
+
 ## 0.4.0 · 2026-12-27
 
 **Upgrading from 0.3.0.** The queue schema and retry behavior are unchanged. If upgrading from an earlier version, stop dispatch and back up the queue before opening it, including for reports. Follow [upgrade and recovery](docs/operations.md#upgrade-and-recovery).

@@ -73,7 +73,7 @@ Before opening a pre-0.3.0 queue with 0.3.0 or later, stop the dispatcher and ba
 
 Back up the queue before upgrading. Older reviews have no evidence of a newer partner version and cannot be dismissed. Historical audit rows retain their original fields.
 
-The release after 0.4.0 adds a `results` table and appends `feed` and `reason` to the report columns. Earlier releases ignore the table, so rolling back leaves results unsent until you upgrade again.
+Version 0.5.0 adds a `results` table and appends `feed` and `reason` to the report columns. Earlier releases ignore the table, so rolling back leaves results unsent until you upgrade again.
 
 Upgrading adds tables for received messages, conflicts, links and inspection history. Links are recorded for visit collisions detected after upgrade. Admissions accepted earlier have no stored message, so their retries are compared by ID, patient and visit only.
 

@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 · 2026-12-27
 
+- Back up the queue before upgrading. Earlier releases leave lab results unsent on rollback. See [upgrade and recovery](docs/operations.md#upgrade-and-recovery).
 - Qualify replay and inspection IDs with `ADT:` or `LAB:`. Check remote Observation versions before writing.
 - Require `--dismiss LAB:message --justification "reason"` and a confirmed newer partner version. Record the version and reason with the dismissal. Exhausted retries remain in review.
 - Accept one numeric ORU^R01 lab result per message and write it as a FHIR Observation once its admission is confirmed.
